@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.Reader;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
@@ -541,16 +542,175 @@ public final class CoreApiClient {
     private CoreApiClient() {
     }
 
+    public static final int MAX_HTTP_RESPONSE_CHARS = 512 * 1024;
+    public static final int MAX_HTTP_HEADER_LINE_CHARS = 16 * 1024;
+    public static final int MAX_HTTP_HEADER_LINES = 64;
+    public static final int MAX_SSE_LINE_CHARS = 64 * 1024;
+    public static final int MAX_SSE_LINES = 16_384;
+    public static final int MAX_SSE_TOTAL_CHARS = 2 * 1024 * 1024;
+    public static final int MAX_SSE_TEXT_CHARS = 256 * 1024;
+    public static final int MAX_NORTHBOUND_FRAME_CHARS = 4 * 1024 * 1024;
+
+    private static final long VERIFIED_CORE_TTL_MS = 10_000L;
+    private static final int VERIFIED_CORE_CACHE_MAX = 64;
+    private static final Map<String, Long> VERIFIED_CORE_CACHE =
+            new LinkedHashMap<String, Long>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+                    return size() > VERIFIED_CORE_CACHE_MAX;
+                }
+            };
+
     /**
-     * Normalizes a user-pasted Bearer token by trimming whitespace/newlines, removing
-     * matching surrounding quotes ({@code "}, {@code '}, {@code `}), and stripping an
-     * optional case-insensitive {@code Bearer } prefix.
+     * Memory-bounded line & character reader protecting against LAN OOM DoS (H-3).
+     * Never allocates beyond {@code maxChars} on a single line without a terminator.
+     */
+    public static final class BoundedLineReader {
+        private final Reader in;
+        private final char[] buf = new char[8192];
+        private int pos = 0;
+        private int end = 0;
+
+        public BoundedLineReader(Reader in) {
+            this.in = in;
+        }
+
+        /**
+         * Reads a single CR/LF- or LF-terminated line up to {@code maxChars} characters.
+         * Returns {@code null} on clean EOF. Throws {@link IOException} if the line exceeds {@code maxChars}.
+         */
+        public String readLine(int maxChars) throws IOException {
+            int limit = Math.max(1, maxChars);
+            StringBuilder sb = new StringBuilder(Math.min(256, limit));
+            boolean sawAny = false;
+            while (true) {
+                if (pos >= end) {
+                    int n = in.read(buf, 0, buf.length);
+                    if (n < 0) {
+                        if (!sawAny) {
+                            return null;
+                        }
+                        trimTrailingCr(sb);
+                        return sb.toString();
+                    }
+                    pos = 0;
+                    end = n;
+                }
+                sawAny = true;
+                int start = pos;
+                while (pos < end) {
+                    char c = buf[pos];
+                    if (c == '\n') {
+                        int chunkLen = pos - start;
+                        if (chunkLen > 0) {
+                            int effectiveLen = chunkLen;
+                            if (buf[pos - 1] == '\r') {
+                                effectiveLen--;
+                            }
+                            if (sb.length() + effectiveLen > limit) {
+                                throw new IOException("Line exceeds limit of " + limit + " chars");
+                            }
+                            sb.append(buf, start, chunkLen);
+                        }
+                        pos++; // consume '\n'
+                        trimTrailingCr(sb);
+                        return sb.toString();
+                    }
+                    pos++;
+                }
+                int chunkLen = pos - start;
+                // Allow one extra char if the trailing char is '\r' awaiting '\n'
+                int trailingCr = (chunkLen > 0 && buf[pos - 1] == '\r') ? 1 : 0;
+                if (sb.length() + chunkLen - trailingCr > limit) {
+                    throw new IOException("Line exceeds limit of " + limit + " chars");
+                }
+                sb.append(buf, start, chunkLen);
+            }
+        }
+
+        /** Reads remaining buffered + underlying characters into {@code dst}. */
+        public int readChars(char[] dst, int off, int len) throws IOException {
+            if (len <= 0) {
+                return 0;
+            }
+            if (pos < end) {
+                int take = Math.min(len, end - pos);
+                System.arraycopy(buf, pos, dst, off, take);
+                pos += take;
+                return take;
+            }
+            return in.read(dst, off, len);
+        }
+
+        private static void trimTrailingCr(StringBuilder sb) {
+            int n = sb.length();
+            if (n > 0 && sb.charAt(n - 1) == '\r') {
+                sb.setLength(n - 1);
+            }
+        }
+    }
+
+    public static void clearVerifiedCoreIdentityCache() {
+        synchronized (VERIFIED_CORE_CACHE) {
+            VERIFIED_CORE_CACHE.clear();
+        }
+    }
+
+    /**
+     * Centralized Core identity verification guard before transmitting Bearer tokens (H-1).
+     * When {@code expectedCoreId} is non-empty, verifies via unauthenticated {@code GET /api/v0/auth}
+     * (cached for a short TTL per {@code (host, webPort, expectedCoreId)}) that the target host's
+     * {@code core_id} matches {@code expectedCoreId}. Never caches failures.
+     */
+    public static boolean verifyCoreIdentityForToken(
+            String host, int webPort, String expectedCoreId, int timeoutMs) {
+        String expId = expectedCoreId != null ? expectedCoreId.trim() : "";
+        if (expId.isEmpty()) {
+            return true;
+        }
+        if (host == null || host.trim().isEmpty() || webPort < 1 || webPort > 65535) {
+            return false;
+        }
+        String cleanHost = host.trim();
+        String key = cleanHost.toLowerCase(java.util.Locale.US) + ":" + webPort + "|"
+                + expId.toLowerCase(java.util.Locale.US);
+        long nowNs = System.nanoTime();
+        synchronized (VERIFIED_CORE_CACHE) {
+            Long expiresAtNs = VERIFIED_CORE_CACHE.get(key);
+            if (expiresAtNs != null && (expiresAtNs.longValue() - nowNs) > 0L) {
+                return true;
+            }
+        }
+        boolean ok = probeCoreHttp(cleanHost, webPort, expId, timeoutMs > 0 ? timeoutMs : 1500);
+        synchronized (VERIFIED_CORE_CACHE) {
+            if (ok) {
+                VERIFIED_CORE_CACHE.put(key, Long.valueOf(System.nanoTime() + VERIFIED_CORE_TTL_MS * 1_000_000L));
+            } else {
+                VERIFIED_CORE_CACHE.remove(key);
+            }
+        }
+        return ok;
+    }
+
+    /**
+     * Normalizes a user-pasted Bearer token by stripping ASCII control characters and Unicode line
+     * separators ({@code \u2028}/{@code \u2029}), trimming whitespace, removing matching surrounding
+     * quotes ({@code "}, {@code '}, {@code `}), and stripping an optional case-insensitive
+     * {@code Bearer } prefix.
      */
     public static String sanitizeBearerToken(String raw) {
         if (raw == null) {
             return "";
         }
-        String s = raw.replace("\r", "").replace("\n", "").trim();
+        StringBuilder cleaned = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < 0x20 || c == 0x7F || c == '\u2028' || c == '\u2029') {
+                continue;
+            }
+            cleaned.append(c);
+        }
+        String s = cleaned.toString().trim();
         s = stripMatchingQuotes(s);
         if (s.length() >= 7 && s.substring(0, 7).equalsIgnoreCase("bearer ")) {
             s = s.substring(7).trim();
@@ -678,10 +838,25 @@ public final class CoreApiClient {
             String expectedSessionId,
             boolean includeArchived,
             String bearerToken) {
+        return clearDeviceConversation(host, webPort, deviceId, expectedSessionId, includeArchived, bearerToken, null);
+    }
+
+    public static ActionOutcome clearDeviceConversation(
+            String host,
+            int webPort,
+            String deviceId,
+            String expectedSessionId,
+            boolean includeArchived,
+            String bearerToken,
+            String expectedCoreId) {
         String cleanSid = expectedSessionId != null ? expectedSessionId.trim() : "";
         if (host == null || host.trim().isEmpty()
                 || deviceId == null || deviceId.trim().isEmpty()
                 || (!includeArchived && cleanSid.isEmpty())) {
+            return ActionOutcome.failure(0);
+        }
+        String cleanHost = host.trim();
+        if (!verifyCoreIdentityForToken(cleanHost, webPort, expectedCoreId, 1500)) {
             return ActionOutcome.failure(0);
         }
         try {
@@ -693,7 +868,7 @@ public final class CoreApiClient {
                 body.put("include_archived", Boolean.TRUE);
             }
             HttpResult res = httpDeleteJson(
-                    host.trim(), webPort, path, MiniJson.stringify(body), cleanToken, 3000);
+                    cleanHost, webPort, path, MiniJson.stringify(body), cleanToken, 3000);
             // Graceful fallback when connected to an older Core that uses deny_unknown_fields
             // without `include_archived` support (returns 400 or 422).
             if (includeArchived && !cleanSid.isEmpty()
@@ -701,7 +876,7 @@ public final class CoreApiClient {
                 Map<String, Object> legacyBody = new LinkedHashMap<String, Object>();
                 legacyBody.put("expected_session_id", cleanSid);
                 res = httpDeleteJson(
-                        host.trim(), webPort, path, MiniJson.stringify(legacyBody), cleanToken, 3000);
+                        cleanHost, webPort, path, MiniJson.stringify(legacyBody), cleanToken, 3000);
             }
             if (res != null && res.code >= 200 && res.code < 300) {
                 return ActionOutcome.success(res.code);
@@ -730,7 +905,7 @@ public final class CoreApiClient {
         }
         byte[] bodyBytes = (jsonBody != null ? jsonBody : "").getBytes(StandardCharsets.UTF_8);
         String cleanTok = sanitizeBearerToken(bearerToken);
-        String hostHeader = host.contains(":") ? ("[" + host + "]:" + webPort) : (host + ":" + webPort);
+        String hostHeader = DeviceRoutingPolicy.formatHostForUrl(host) + ":" + webPort;
         StringBuilder req = new StringBuilder(256);
         req.append("DELETE ").append(path).append(" HTTP/1.1\r\n");
         req.append("Host: ").append(hostHeader).append("\r\n");
@@ -753,9 +928,9 @@ public final class CoreApiClient {
             }
             os.flush();
 
-            BufferedReader br = new BufferedReader(
+            BoundedLineReader br = new BoundedLineReader(
                     new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
-            String statusLine = br.readLine();
+            String statusLine = br.readLine(MAX_HTTP_HEADER_LINE_CHARS);
             if (statusLine == null) {
                 return null;
             }
@@ -768,16 +943,20 @@ public final class CoreApiClient {
                     code = 0;
                 }
             }
-            // Skip response headers
+            // Skip response headers with strict line-length and line-count caps (H-3)
+            int headerLines = 0;
             String line;
-            while ((line = br.readLine()) != null && !line.isEmpty()) {
-                // drain headers
+            while ((line = br.readLine(MAX_HTTP_HEADER_LINE_CHARS)) != null && !line.isEmpty()) {
+                headerLines++;
+                if (headerLines > MAX_HTTP_HEADER_LINES) {
+                    throw new IOException("HTTP response header count exceeds " + MAX_HTTP_HEADER_LINES);
+                }
             }
             // Read bounded response body (<= 16KB)
             StringBuilder respBody = new StringBuilder();
             char[] buf = new char[1024];
             int r;
-            while ((r = br.read(buf)) != -1 && respBody.length() < 16384) {
+            while ((r = br.readChars(buf, 0, buf.length)) != -1 && respBody.length() < 16384) {
                 int take = Math.min(r, 16384 - respBody.length());
                 respBody.append(buf, 0, take);
             }
@@ -795,24 +974,35 @@ public final class CoreApiClient {
     }
 
     /**
-     * Unauthenticated Core reachability & optional identity probe (P0-1): queries
+     * Unauthenticated Core reachability & optional identity probe (P0-1 / H-1 fail-closed): queries
      * {@code GET /api/v0/auth} (auth-exempt on hm-core) WITHOUT ever sending an
      * {@code Authorization: Bearer} header. When {@code expectedCoreId} is non-empty,
-     * rejects a colliding foreign Core whose {@code core_id} does not match.
+     * strictly requires a JSON object containing {@code configured} and a matching {@code core_id}
+     * (rejecting plain-text or colliding responses).
      */
     public static boolean probeCoreHttp(String host, int webPort, String expectedCoreId, int timeoutMs) {
         try {
             String expId = expectedCoreId != null ? expectedCoreId.trim() : "";
             HttpResult authRes = httpRequest("GET", host, webPort, "/api/v0/auth", null, null, timeoutMs);
-            if (authRes != null && authRes.code == 200 && authRes.body != null && authRes.body.contains("configured")) {
-                if (!expId.isEmpty() && authRes.body.trim().startsWith("{")) {
-                    Map<String, Object> obj = MiniJson.parseObject(authRes.body);
-                    String actualCoreId = MiniJson.getString(obj, "core_id", "").trim();
-                    if (!actualCoreId.equalsIgnoreCase(expId)) {
+            if (authRes != null && authRes.code == 200 && authRes.body != null) {
+                String trimmed = authRes.body.trim();
+                if (!expId.isEmpty()) {
+                    if (!trimmed.startsWith("{")) {
                         return false;
                     }
+                    Map<String, Object> obj = MiniJson.parseObject(trimmed);
+                    if (!obj.containsKey("configured")) {
+                        return false;
+                    }
+                    String actualCoreId = MiniJson.getString(obj, "core_id", "").trim();
+                    return !actualCoreId.isEmpty() && actualCoreId.equalsIgnoreCase(expId);
                 }
-                return true;
+                if (trimmed.startsWith("{")) {
+                    Map<String, Object> obj = MiniJson.parseObject(trimmed);
+                    if (obj.containsKey("configured")) {
+                        return true;
+                    }
+                }
             }
             if (!expId.isEmpty()) {
                 return false;
@@ -1531,7 +1721,24 @@ public final class CoreApiClient {
             long expectedRevision,
             boolean approve,
             String bearerToken) {
+        return decideConfirmationWithResult(
+                host, webPort, actionId, expectedState, expectedRevision, approve, bearerToken, null);
+    }
+
+    public static ActionOutcome decideConfirmationWithResult(
+            String host,
+            int webPort,
+            String actionId,
+            String expectedState,
+            long expectedRevision,
+            boolean approve,
+            String bearerToken,
+            String expectedCoreId) {
         if (host == null || host.trim().isEmpty() || actionId == null || actionId.trim().isEmpty()) {
+            return ActionOutcome.failure(0);
+        }
+        String cleanHost = host.trim();
+        if (!verifyCoreIdentityForToken(cleanHost, webPort, expectedCoreId, 1500)) {
             return ActionOutcome.failure(0);
         }
         String initState = (expectedState != null && !expectedState.trim().isEmpty()) ? expectedState.trim() : "pending";
@@ -1542,7 +1749,7 @@ public final class CoreApiClient {
             bodyMap.put("expected_state", initState);
             bodyMap.put("expected_revision", initRev);
             String path = "/api/v1/confirmations/" + encId + (approve ? "/approve" : "/reject");
-            HttpResult res = httpRequest("POST", host, webPort, path, MiniJson.stringify(bodyMap), bearerToken, 6000);
+            HttpResult res = httpRequest("POST", cleanHost, webPort, path, MiniJson.stringify(bodyMap), bearerToken, 6000);
             if (res == null || res.code < 200 || res.code >= 300) {
                 return ActionOutcome.failure(res != null ? res.code : 0);
             }
@@ -1567,7 +1774,7 @@ public final class CoreApiClient {
             execBody.put("expected_state", nextState);
             execBody.put("expected_revision", nextRev);
             HttpResult execRes = httpRequest(
-                    "POST", host, webPort,
+                    "POST", cleanHost, webPort,
                     "/api/v1/confirmations/" + encId + "/execute",
                     MiniJson.stringify(execBody),
                     bearerToken, 10_000);
@@ -1613,11 +1820,20 @@ public final class CoreApiClient {
 
     public static ActionOutcome stopRemoteDeviceWithResult(
             String host, int webPort, String deviceId, String bearerToken) {
-        if (host == null || deviceId == null || deviceId.isEmpty()) {
+        return stopRemoteDeviceWithResult(host, webPort, deviceId, bearerToken, null);
+    }
+
+    public static ActionOutcome stopRemoteDeviceWithResult(
+            String host, int webPort, String deviceId, String bearerToken, String expectedCoreId) {
+        if (host == null || host.trim().isEmpty() || deviceId == null || deviceId.isEmpty()) {
+            return ActionOutcome.failure(0);
+        }
+        String cleanHost = host.trim();
+        if (!verifyCoreIdentityForToken(cleanHost, webPort, expectedCoreId, 1500)) {
             return ActionOutcome.failure(0);
         }
         try {
-            HttpResult res = httpRequest("POST", host, webPort,
+            HttpResult res = httpRequest("POST", cleanHost, webPort,
                     "/api/v0/devices/" + encodePathSegment(deviceId) + "/stop",
                     "{}", bearerToken, 2500);
             if (res != null && res.code >= 200 && res.code < 300) {
@@ -1635,11 +1851,20 @@ public final class CoreApiClient {
 
     public static ActionOutcome pauseRemoteDeviceWithResult(
             String host, int webPort, String deviceId, String bearerToken) {
-        if (host == null || deviceId == null || deviceId.isEmpty()) {
+        return pauseRemoteDeviceWithResult(host, webPort, deviceId, bearerToken, null);
+    }
+
+    public static ActionOutcome pauseRemoteDeviceWithResult(
+            String host, int webPort, String deviceId, String bearerToken, String expectedCoreId) {
+        if (host == null || host.trim().isEmpty() || deviceId == null || deviceId.isEmpty()) {
+            return ActionOutcome.failure(0);
+        }
+        String cleanHost = host.trim();
+        if (!verifyCoreIdentityForToken(cleanHost, webPort, expectedCoreId, 1500)) {
             return ActionOutcome.failure(0);
         }
         try {
-            HttpResult res = httpRequest("POST", host, webPort,
+            HttpResult res = httpRequest("POST", cleanHost, webPort,
                     "/api/v0/devices/" + encodePathSegment(deviceId) + "/program/pause",
                     "{}", bearerToken, 2500);
             if (res == null || res.code < 200 || res.code >= 300) {
@@ -1672,12 +1897,22 @@ public final class CoreApiClient {
 
     public static ActionOutcome controlRemoteMediaWithResult(
             String host, int webPort, String deviceId, String action, String bearerToken) {
-        if (host == null || deviceId == null || deviceId.isEmpty() || action == null || action.trim().isEmpty()) {
+        return controlRemoteMediaWithResult(host, webPort, deviceId, action, bearerToken, null);
+    }
+
+    public static ActionOutcome controlRemoteMediaWithResult(
+            String host, int webPort, String deviceId, String action, String bearerToken, String expectedCoreId) {
+        if (host == null || host.trim().isEmpty() || deviceId == null || deviceId.isEmpty()
+                || action == null || action.trim().isEmpty()) {
+            return ActionOutcome.failure(0);
+        }
+        String cleanHost = host.trim();
+        if (!verifyCoreIdentityForToken(cleanHost, webPort, expectedCoreId, 1500)) {
             return ActionOutcome.failure(0);
         }
         String norm = action.trim().toLowerCase(java.util.Locale.US);
         try {
-            HttpResult res = httpRequest("POST", host, webPort,
+            HttpResult res = httpRequest("POST", cleanHost, webPort,
                     "/api/v0/devices/" + encodePathSegment(deviceId) + "/media/control",
                     buildMediaControlPostBody(norm), bearerToken, 3000);
             if (res != null && res.code >= 200 && res.code < 300) {
@@ -1692,10 +1927,10 @@ public final class CoreApiClient {
             // Fallback for older Cores without /media/control
             if (res != null && res.code == 404) {
                 if ("pause".equals(norm)) {
-                    return pauseRemoteDeviceWithResult(host, webPort, deviceId, bearerToken);
+                    return pauseRemoteDeviceWithResult(cleanHost, webPort, deviceId, bearerToken, expectedCoreId);
                 }
                 if ("resume".equals(norm)) {
-                    HttpResult r2 = httpRequest("POST", host, webPort,
+                    HttpResult r2 = httpRequest("POST", cleanHost, webPort,
                             "/api/v0/devices/" + encodePathSegment(deviceId) + "/program/resume",
                             "{}", bearerToken, 2500);
                     if (r2 != null && r2.code >= 200 && r2.code < 300 && r2.body != null) {
@@ -1706,7 +1941,7 @@ public final class CoreApiClient {
                     return ActionOutcome.failure(r2 != null ? r2.code : 0);
                 }
                 if ("stop".equals(norm)) {
-                    return stopRemoteDeviceWithResult(host, webPort, deviceId, bearerToken);
+                    return stopRemoteDeviceWithResult(cleanHost, webPort, deviceId, bearerToken, expectedCoreId);
                 }
             }
             return ActionOutcome.failure(res != null ? res.code : 0);
@@ -1722,11 +1957,20 @@ public final class CoreApiClient {
 
     public static ActionOutcome setRemoteDeviceVolumeWithResult(
             String host, int webPort, String deviceId, double linearVolume, String bearerToken) {
-        if (host == null || deviceId == null || deviceId.isEmpty()) {
+        return setRemoteDeviceVolumeWithResult(host, webPort, deviceId, linearVolume, bearerToken, null);
+    }
+
+    public static ActionOutcome setRemoteDeviceVolumeWithResult(
+            String host, int webPort, String deviceId, double linearVolume, String bearerToken, String expectedCoreId) {
+        if (host == null || host.trim().isEmpty() || deviceId == null || deviceId.isEmpty()) {
+            return ActionOutcome.failure(0);
+        }
+        String cleanHost = host.trim();
+        if (!verifyCoreIdentityForToken(cleanHost, webPort, expectedCoreId, 1500)) {
             return ActionOutcome.failure(0);
         }
         try {
-            HttpResult res = httpRequest("POST", host, webPort,
+            HttpResult res = httpRequest("POST", cleanHost, webPort,
                     "/api/v0/devices/" + encodePathSegment(deviceId) + "/volume",
                     buildVolumePostBody(linearVolume), bearerToken, 2500);
             if (res != null && res.code >= 200 && res.code < 300) {
@@ -1760,14 +2004,32 @@ public final class CoreApiClient {
             Boolean wakeAck,
             String wakeArbitration,
             String bearerToken) {
-        if (host == null || deviceId == null || deviceId.isEmpty()) {
+        return updateDeviceModeWithResult(
+                host, webPort, deviceId, duplexRequested, bargeIn, wakeAck, wakeArbitration, bearerToken, null);
+    }
+
+    public static ActionOutcome updateDeviceModeWithResult(
+            String host,
+            int webPort,
+            String deviceId,
+            String duplexRequested,
+            Boolean bargeIn,
+            Boolean wakeAck,
+            String wakeArbitration,
+            String bearerToken,
+            String expectedCoreId) {
+        if (host == null || host.trim().isEmpty() || deviceId == null || deviceId.isEmpty()) {
+            return ActionOutcome.failure(0);
+        }
+        String cleanHost = host.trim();
+        if (!verifyCoreIdentityForToken(cleanHost, webPort, expectedCoreId, 1500)) {
             return ActionOutcome.failure(0);
         }
         try {
             String encDev = encodePathSegment(deviceId);
             HttpResult res = httpRequest(
                     "PUT",
-                    host,
+                    cleanHost,
                     webPort,
                     "/api/v0/mode/" + encDev,
                     buildModePutBody(duplexRequested, bargeIn, wakeAck, wakeArbitration),
@@ -1817,8 +2079,16 @@ public final class CoreApiClient {
         long confirmationRevision = 1L;
         StringBuilder streamed = new StringBuilder();
         boolean sawEvent = false;
+        BoundedLineReader reader = new BoundedLineReader(br);
+        int lineCount = 0;
+        long totalChars = 0L;
         String line;
-        while ((line = br.readLine()) != null) {
+        while ((line = reader.readLine(MAX_SSE_LINE_CHARS)) != null) {
+            lineCount++;
+            totalChars += line.length() + 1L;
+            if (lineCount > MAX_SSE_LINES || totalChars > MAX_SSE_TOTAL_CHARS) {
+                break;
+            }
             String trimmed = line.trim();
             if (trimmed.isEmpty() || trimmed.startsWith(":")) {
                 continue;
@@ -1842,20 +2112,26 @@ public final class CoreApiClient {
                 } else if ("answer".equals(type)) {
                     String txt = MiniJson.getString(ev, "text", "");
                     if (!txt.isEmpty()) {
-                        answer = txt;
+                        answer = txt.length() > MAX_SSE_TEXT_CHARS
+                                ? txt.substring(0, MAX_SSE_TEXT_CHARS)
+                                : txt;
                     }
                 } else if ("token".equals(type)) {
                     String tok = MiniJson.getString(ev, "text", "");
-                    if (!tok.isEmpty()) {
-                        streamed.append(tok);
+                    if (!tok.isEmpty() && streamed.length() < MAX_SSE_TEXT_CHARS) {
+                        int rem = MAX_SSE_TEXT_CHARS - streamed.length();
+                        streamed.append(tok, 0, Math.min(tok.length(), rem));
                     }
                 } else if ("fact".equals(type)) {
                     String fact = MiniJson.getString(ev, "text", "");
-                    if (!fact.isEmpty()) {
-                        if (streamed.length() > 0) {
+                    if (!fact.isEmpty() && streamed.length() < MAX_SSE_TEXT_CHARS) {
+                        if (streamed.length() > 0 && streamed.length() < MAX_SSE_TEXT_CHARS) {
                             streamed.append('\n');
                         }
-                        streamed.append(fact);
+                        int rem = MAX_SSE_TEXT_CHARS - streamed.length();
+                        if (rem > 0) {
+                            streamed.append(fact, 0, Math.min(fact.length(), rem));
+                        }
                     }
                 } else if ("confirmation_required".equals(type)) {
                     Map<String, Object> action = MiniJson.getObject(ev, "action");
@@ -1930,13 +2206,22 @@ public final class CoreApiClient {
 
     public static ChatReply sendChatTextWithReply(
             String host, int webPort, String sessionId, String bearerToken, String text) {
-        if (host == null || text == null || text.trim().isEmpty()) {
+        return sendChatTextWithReply(host, webPort, sessionId, bearerToken, text, null);
+    }
+
+    public static ChatReply sendChatTextWithReply(
+            String host, int webPort, String sessionId, String bearerToken, String text, String expectedCoreId) {
+        if (host == null || host.trim().isEmpty() || text == null || text.trim().isEmpty()) {
             return new ChatReply(false, sessionId, "", "empty_text");
+        }
+        String cleanHost = host.trim();
+        if (!verifyCoreIdentityForToken(cleanHost, webPort, expectedCoreId, 1500)) {
+            return new ChatReply(false, sessionId, "", "core_id_mismatch");
         }
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("http://" + host + ":" + webPort + "/api/v0/chat");
-            conn = isPrivateOrTailscaleHost(host)
+            URL url = new URL("http://" + DeviceRoutingPolicy.formatHostForUrl(cleanHost) + ":" + webPort + "/api/v0/chat");
+            conn = isPrivateOrTailscaleHost(cleanHost)
                     ? (HttpURLConnection) url.openConnection(Proxy.NO_PROXY)
                     : (HttpURLConnection) url.openConnection();
             conn.setInstanceFollowRedirects(false);
@@ -2136,10 +2421,18 @@ public final class CoreApiClient {
      */
     public static ConversationHistoryResult fetchConversationHistory(
             String host, int webPort, String deviceId, String bearerToken) {
+        return fetchConversationHistory(host, webPort, deviceId, bearerToken, null);
+    }
+
+    public static ConversationHistoryResult fetchConversationHistory(
+            String host, int webPort, String deviceId, String bearerToken, String expectedCoreId) {
         if (host == null || host.trim().isEmpty() || deviceId == null || deviceId.trim().isEmpty()) {
             return new ConversationHistoryResult(Collections.<ChatEntry>emptyList(), "", false, false);
         }
         String cleanHost = host.trim();
+        if (!verifyCoreIdentityForToken(cleanHost, webPort, expectedCoreId, 1500)) {
+            return new ConversationHistoryResult(Collections.<ChatEntry>emptyList(), "", false, false);
+        }
         String cleanToken = sanitizeBearerToken(bearerToken);
         try {
             String encDev = encodePathSegment(deviceId.trim());
@@ -2262,8 +2555,12 @@ public final class CoreApiClient {
             return false;
         }
         String h = host.trim();
+        if (h.startsWith("[") && h.endsWith("]") && h.length() >= 2) {
+            h = h.substring(1, h.length() - 1).trim();
+        }
         return CoreDiscovery.isPrivateOrTailscaleIp(h)
-                || h.startsWith("127.")
+                || CoreDiscovery.isLoopbackIpv4(h)
+                || "::1".equals(h)
                 || "localhost".equalsIgnoreCase(h);
     }
 
@@ -2279,8 +2576,9 @@ public final class CoreApiClient {
             String jsonBody,
             String bearerToken,
             int timeoutMs) throws IOException {
-        URL url = new URL("http://" + host + ":" + webPort + path);
-        HttpURLConnection conn = isPrivateOrTailscaleHost(host)
+        String cleanHost = host != null ? host.trim() : "";
+        URL url = new URL("http://" + DeviceRoutingPolicy.formatHostForUrl(cleanHost) + ":" + webPort + path);
+        HttpURLConnection conn = isPrivateOrTailscaleHost(cleanHost)
                 ? (HttpURLConnection) url.openConnection(Proxy.NO_PROXY)
                 : (HttpURLConnection) url.openConnection();
         conn.setInstanceFollowRedirects(false);
@@ -2309,9 +2607,11 @@ public final class CoreApiClient {
             }
             StringBuilder sb = new StringBuilder();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    sb.append(line);
+                char[] buf = new char[4096];
+                int r;
+                while ((r = br.read(buf)) != -1 && sb.length() < MAX_HTTP_RESPONSE_CHARS) {
+                    int take = Math.min(r, MAX_HTTP_RESPONSE_CHARS - sb.length());
+                    sb.append(buf, 0, take);
                 }
             }
             return new HttpResult(code, sb.toString());

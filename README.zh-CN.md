@@ -9,6 +9,7 @@
     <a href="https://mymate.homes">官方网站 (mymate.homes)</a>
   </p>
   <p>
+    <img src="https://img.shields.io/badge/Release-v2.5.0_(小瑞像素桌宠)-E5A952?style=flat-square" alt="Release v2.5.0" />
     <img src="https://img.shields.io/badge/Android-5.0_(API_21)_~_16-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 5-16" />
     <img src="https://img.shields.io/badge/Protocol-Northbound_v2-2563EB?style=flat-square" alt="Northbound v2" />
     <img src="https://img.shields.io/badge/离线唤醒-Sherpa--ONNX_JNI-1f6b45?style=flat-square" alt="离线唤醒" />
@@ -18,15 +19,29 @@
 
 ---
 
+## 认识「小瑞」— 48×48 像素桌面精灵（`v2.5.0` 正式发布）
+
+<p align="center">
+  <img src="docs/assets/xiaorui-showcase.png" alt="小瑞 48x48 像素桌面精灵 — 8 种表情动作态（待机、聆听、思考、说话、听歌、睡眠、拖拽、边缘探头）" width="88%" />
+</p>
+
+自 **`v2.5.0`** 起，Home Mate Android 正式推出基于 **Pet Pack Spec v1** 打造的 **「小瑞」48×48 像素桌面精灵**（内置于 `full-arm64` 与 `universal` 安装包）：
+- **三场景无缝协同**：支持在 **语音主舞台** 一键切换「3D 星云球 ↔ 像素小瑞」、**OLED 床头息屏 StandBy** 伴睡呼吸、以及系统级 **桌面悬浮小精灵**（默认贴边半探头不挡操作）。
+- **8 种细腻像素态 + 单焦点光效**：覆盖 `IDLE`（待机）、`LISTENING`（冰蓝聆听光环）、`THINKING`（思考闪烁）、`SPEAKING`（胸口暖琥珀核随语音实时律动）、`MUSIC`（耳机与低音节拍）、`SLEEP`（息屏打盹）、`DRAG`（拎起拖拽）与 `PEEK`（左右贴边自动镜像探头）。
+- **自然手势与快捷胶囊**：单击立即唤醒（半双工或直进全双工可配置）、双击切换全双工 S2S 聊天、长按呼出快捷菜单（全双工 / 静音 / 打开主界面 / 临时隐藏）、拖拽至底部 `×` 隐藏且通知栏可一键唤回，空闲 3 秒自动缩回边缘探头。
+
+---
+
 ## 生态定位与使用前提
 
-本仓库是 **Home Mate** 统一三仓开源生态中的 **Android 通用自适应客户端与语音网关**：
+本仓库是 **Home Mate** 统一四仓开源生态中的 **Android 通用自适应客户端与语音网关**：
 
-| 仓库 | 定位 | 关系 |
-| :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | 核心边缘大脑（`hm-core` + Vue 3 控制台 + 家庭主脑编排） | **必需前置条件**：需先在 NAS / Docker / 电脑或音箱上运行至少一台 `hm-core` |
-| **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | Linux 统一硬件语音网关（Echo Dot 2 + 小米 LX06 256MB / 128MB） | 家庭硬件音箱节点，可在 Android「全屋」页统一发现与控播 |
-| **`yes999zc/home-mate-gateway-android`** *（本仓）* | Android 通用自适应零依赖 APK | 通过局域网或 Tailscale 接入 `hm-core`，兼具远场语音终端 + 全屋中控 |
+| 仓库 | 最新版本 | 定位 | 关系 |
+| :--- | :--- | :--- | :--- |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.5.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.1) | 核心边缘大脑（`hm-core` + Vue 3 控制台 + 家庭主脑编排） | **必需前置条件**：需先在 NAS / Docker / 电脑或音箱上运行至少一台 `hm-core` |
+| **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.2.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.1) | Linux 统一硬件语音网关（Echo Dot 2 + 小米 LX06 256MB / 128MB） | 家庭硬件音箱节点，可在 Android「全屋」页统一发现与控播 |
+| **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | ESP-IDF 6.1 一仓三板 ESP32-S3 网关（CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏） | 同屋 ESP32-S3 桌面屏与语音终端（WakeNet9、全双工 S2S、`DisplayImage`） |
+| **`yes999zc/home-mate-gateway-android`** *（本仓）* | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | Android 通用自适应零依赖 APK（内置**小瑞像素桌宠**） | 通过局域网或 Tailscale 接入 `hm-core`，兼具远场语音终端 + 全屋中控 |
 
 ### 接入前置条件
 1. **一台运行中的 Home Mate Core（`hm-core`）**：
@@ -73,9 +88,11 @@
 
 | 版本 | 体积 | 内置原生组件 | 适用设备 / 推荐场景 |
 | :--- | :--- | :--- | :--- |
-| **`full-arm64`** | **~13 MB** | 64 位 `arm64-v8a/libsherpa-onnx-jni.so` + 离线 KWS 模型 | **现代 64 位安卓手机 / 平板首选**——支持免提离线语音唤醒，体积比通用包小 8 MB |
-| **`universal`**（`hm.apk`） | **~21 MB** | 同时含 **64 位 `arm64-v8a` + 32 位 `armeabi-v7a`** 原生库 + 离线 KWS 模型 | **32 位 86 墙面屏、老旧安卓平板、斐讯 R1，或不确定设备架构时闭眼选它** |
-| **`slim`** | **~225 KB** | 纯 Java/DEX（不含本地离线唤醒引擎与模型） | **极轻量纯控制端**——支持全屋切控、文字对话、点击按钮语音与设置，适合存储极紧或不需要随时喊唤醒词的设备 |
+| **[`full-arm64`（`v2.5.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/HomeMate-Gateway-v2.5.0-full-arm64.apk)** | **~13 MB** | 64 位 `arm64-v8a/libsherpa-onnx-jni.so` + 离线 KWS 模型 + **小瑞像素桌宠** | **现代 64 位安卓手机 / 平板首选**——支持免提离线语音唤醒与小瑞桌宠，体积比通用包小 8 MB |
+| **[`universal`（`hm.apk`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/HomeMate-Gateway-v2.5.0-universal.apk)** | **~21 MB** | 同时含 **64 位 `arm64-v8a` + 32 位 `armeabi-v7a`** 原生库 + 离线 KWS 模型 + **小瑞像素桌宠** | **32 位 86 墙面屏、老旧安卓平板、斐讯 R1，或不确定设备架构时闭眼选它** |
+| **[`slim`（`v2.5.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/HomeMate-Gateway-v2.5.0-slim.apk)** | **~260 KB** | 纯 Java/DEX（不含本地离线唤醒引擎、模型与桌宠素材） | **极轻量纯控制端**——支持全屋切控、文字对话、点击按钮语音与设置，适合存储极紧或不需要随时喊唤醒词的设备 |
+
+校验文件：[`SHA256SUMS.txt`（`v2.5.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/SHA256SUMS.txt)。
 
 ---
 

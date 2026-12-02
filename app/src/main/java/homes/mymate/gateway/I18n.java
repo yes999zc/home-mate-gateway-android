@@ -159,6 +159,9 @@ public final class I18n {
         put("console_open_ext", "浏览器打开", "Open External");
         put("console_unavailable", "当前系统未安装 WebView 组件，请使用外部浏览器打开", "System WebView unavailable; please open in external browser");
         put("console_unconfigured", "请先扫描局域网或自定义添加 Home Mate Core", "Please scan your LAN or add a Home Mate Core first");
+        put("console_verifying", "正在校验 Core 身份…", "Verifying Core identity…");
+        put("console_core_id_blocked_status", "已阻止加载（Core 身份不匹配或不可达）", "Blocked (Core identity mismatch or unreachable)");
+        put("console_core_id_blocked_toast", "未通过 Core 身份校验，已阻止加载控制台并清除本地凭证缓存", "Core identity check failed; console load blocked and origin storage cleared");
 
         // Settings
         put("settings_profiles_title", "Core 服务器档案", "Core Server Profiles");
@@ -229,6 +232,35 @@ public final class I18n {
         put("confirm_action_denied", "已拒绝该操作。", "Action rejected.");
         put("confirm_action_approve_failed", "批准/执行操作失败（请检查配对令牌或前往控制台）。", "Failed to approve/execute action (check pairing token or open Console).");
         put("confirm_action_deny_failed", "拒绝操作失败。", "Failed to reject action.");
+
+        // Xiao Rui Pixel Pet & Floating Overlay
+        put("visual_mode_title", "语音形象", "Voice Visual");
+        put("visual_mode_orb", "星云球", "Nebula Orb");
+        put("visual_mode_pet", "像素小瑞", "Xiao Rui");
+        put("settings_pet_title", "像素小瑞与悬浮窗", "Xiao Rui & Floating Pet");
+        put("settings_floating_pet", "桌面悬浮小瑞", "Floating Xiao Rui");
+        put("settings_floating_pet_desc", "默认贴边半探头常驻，轻触滑出对话，拖至底部 × 临时收起", "Docks at screen edge; tap to chat, drag to bottom × to hide");
+        put("settings_floating_tap_action", "半隐藏单击动作", "Single Tap from Peek");
+        put("settings_floating_tap_half", "半双工聆听 (默认)", "Half Duplex");
+        put("settings_floating_tap_full", "直进全双工聊天", "Direct Full Duplex");
+        put("settings_floating_bubble", "悬浮气泡字幕", "Floating Speech Bubbles");
+        put("settings_floating_perm_title", "需要悬浮窗权限", "Overlay Permission Required");
+        put("settings_floating_perm_msg", "开启桌面悬浮小瑞需要允许「显示在其他应用上层」，授权后返回即可生效。", "Allow 'Display over other apps' so Xiao Rui can float on your screen.");
+        put("settings_floating_perm_go", "去开启", "Grant");
+        put("settings_floating_perm_denied", "未授予悬浮窗权限，悬浮小瑞保持关闭", "Overlay permission not granted; floating Xiao Rui stays off");
+        put("pet_menu_full_duplex", "切换全双工", "Full Duplex");
+        put("pet_menu_half_duplex", "切回半双工", "Half Duplex");
+        put("pet_menu_mute", "静音", "Mute");
+        put("pet_menu_unmute", "取消静音", "Unmute");
+        put("pet_menu_open_app", "打开主界面", "Open App");
+        put("pet_menu_hide", "关闭悬浮", "Close overlay");
+        put("pet_dismiss_hint", "拖到此处关闭悬浮", "Drop here to close");
+        put("pet_notif_summon", "唤出小瑞", "Summon Xiao Rui");
+        put("pet_toast_full_on", "已切换全双工实时聊天", "Full-Duplex S2S enabled");
+        put("pet_toast_full_off", "已切回半双工日常模式", "Switched back to Half-Duplex");
+        put("pet_toast_hidden", "悬浮小瑞已关闭，可在设置或通知栏重新开启", "Xiao Rui closed — reopen in Settings or notification");
+        put("pet_bubble_listening", "我在听...", "Listening...");
+        put("pet_bubble_thinking", "思考中...", "Thinking...");
     }
 
     private static void put(String key, String zh, String en) {

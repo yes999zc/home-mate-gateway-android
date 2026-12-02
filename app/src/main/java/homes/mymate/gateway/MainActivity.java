@@ -34,7 +34,9 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
@@ -57,7 +59,14 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
+import homes.mymate.gateway.pet.AssetPetSkinProvider;
+import homes.mymate.gateway.pet.FloatingPetController;
+import homes.mymate.gateway.pet.PetConfigStore;
+import homes.mymate.gateway.pet.PetSpriteView;
+import homes.mymate.gateway.pet.PetStateArbitrator;
+import homes.mymate.gateway.pet.PetVisualState;
 import homes.mymate.gateway.protocol.CoreApiClient;
 import homes.mymate.gateway.protocol.CoreDiscovery;
 import homes.mymate.gateway.protocol.DeviceRoutingPolicy;
@@ -123,7 +132,11 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
     private LinearLayout onboardingCard;
     private LinearLayout authBannerCard;
     private LinearLayout orbStageContainer;
+    private FrameLayout heroVisualHost;
     private ParticleOrbView heroOrb;
+    private PetSpriteView heroPet;
+    private TextView tvStageVisualOrb;
+    private TextView tvStageVisualPet;
     private TextView tvOrbState;
     private LinearLayout voiceActionRow;
     private ImageView btnMuteCircle;
@@ -173,6 +186,9 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
     private WebView webView;
     private String lastLoadedWebUrl = "";
     private String lastLoadedWebToken = "";
+    private String lastLoadedWebCoreId = "";
+    private boolean clearConsoleHistoryOnBlank = false;
+    private final AtomicLong consoleLoadGen = new AtomicLong(0L);
 
     // Settings widgets
     private LinearLayout profilesContainer;
@@ -185,6 +201,12 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
     private TextView tvKwsScoreValue;
     private SeekBar sbKwsScore;
     private TextView tvBatteryStatus;
+    private TextView tvSettingsVisualOrb;
+    private TextView tvSettingsVisualPet;
+    private Switch swFloatingPet;
+    private LinearLayout floatingPetSubOptions;
+    private boolean pendingOverlayPermissionEnable = false;
+    private boolean updatingFloatingSwitch = false;
 
     // Diff fingerprints
     private String lastTranscriptFingerprint = "";
@@ -206,9 +228,12 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
     private final AudioEngine.EnergyListener liveEnergyListener = new AudioEngine.EnergyListener() {
         @Override
         public void onLiveAudioEnergy(double rmsDbfs, double bassDbfs, boolean isMusic) {
-            ParticleOrbView orb = heroOrb;
-            if (orb != null && !standByActive && activeTab == TAB_VOICE) {
-                orb.setLiveAudioEnergy(rmsDbfs, bassDbfs, isMusic);
+            if (!standByActive && activeTab == TAB_VOICE) {
+                if (isPetVisualSelected() && heroPet != null) {
+                    heroPet.setLiveAudioEnergy(rmsDbfs, bassDbfs, isMusic);
+                } else if (heroOrb != null) {
+                    heroOrb.setLiveAudioEnergy(rmsDbfs, bassDbfs, isMusic);
+                }
             }
             StandByOverlayView sb = standByOverlay;
             if (sb != null && standByActive) {
@@ -232,6 +257,12 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             gatewayService.setUiTelemetryListener(MainActivity.this);
             gatewayService.setLiveEnergyListener(liveEnergyListener);
             gatewayService.ensureCaptureRunningIfPermitted();
+            if (gatewayService.isR1HardwareDetected()
+                    && deviceProfile != null
+                    && !deviceProfile.isHeadless
+                    && DeviceProfile.FormFactor.AUTO.id.equalsIgnoreCase(config.getDeviceProfileId())) {
+                rebuildFullUi();
+            }
             scheduleUiRefresh();
             if (activeTab == TAB_ROOMS) {
                 refreshWholeHomeRoomCards();
@@ -256,13 +287,26 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
         }
     };
 
+    private static final String STATE_PENDING_OVERLAY_ENABLE = "state_pending_overlay_enable";
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            pendingOverlayPermissionEnable = savedInstanceState.getBoolean(STATE_PENDING_OVERLAY_ENABLE, false);
+        }
         config = new GatewayConfig(this);
         rebuildFullUi();
         requestRuntimePermissionsIfNeeded();
         startAndBindGatewayService();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (outState != null) {
+            outState.putBoolean(STATE_PENDING_OVERLAY_ENABLE, pendingOverlayPermissionEnable);
+        }
     }
 
     @Override
@@ -290,11 +334,21 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             tvBatteryStatus.setText(isIgnoringBatteryOptimizations()
                     ? tr("settings_battery_ok") : tr("settings_battery_recommended"));
         }
+        handleOverlayPermissionReturnIfNeeded();
         syncOrbAnimationStates();
     }
 
     @Override
     protected void onPause() {
+        if (heroOrb != null) {
+            heroOrb.setPaused(true);
+        }
+        if (heroPet != null) {
+            heroPet.setPaused(true);
+        }
+        if (standByOverlay != null) {
+            standByOverlay.setPaused(true);
+        }
         if (webView != null) {
             webView.onPause();
         }
@@ -306,6 +360,9 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
         dismissActiveDialog();
         if (heroOrb != null) {
             heroOrb.setPaused(true);
+        }
+        if (heroPet != null) {
+            heroPet.setPaused(true);
         }
         if (standByOverlay != null) {
             standByOverlay.setPaused(true);
@@ -323,7 +380,8 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             setStandByVisible(false);
             return;
         }
-        if (activeTab == TAB_CONSOLE && webView != null && webView.canGoBack()) {
+        if (activeTab == TAB_CONSOLE && webView != null
+                && DeviceRoutingPolicy.canNavigateWebConsoleBack(lastLoadedWebUrl, webView.canGoBack())) {
             webView.goBack();
             return;
         }
@@ -344,6 +402,7 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
     @Override
     protected void onDestroy() {
         dismissActiveDialog();
+        releasePetViews();
         if (serviceBound) {
             if (gatewayService != null) {
                 gatewayService.setUiTelemetryListener(null);
@@ -352,6 +411,7 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             unbindService(serviceConnection);
             serviceBound = false;
         }
+        consoleLoadGen.incrementAndGet();
         if (webView != null) {
             try {
                 ViewGroup parent = (ViewGroup) webView.getParent();
@@ -429,18 +489,62 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
         }
     }
 
+    private boolean isPetFeatureAvailable() {
+        return AssetPetSkinProvider.isPetFeatureAvailable(this);
+    }
+
+    private boolean isPetVisualSelected() {
+        return isPetFeatureAvailable()
+                && config != null
+                && PetConfigStore.VISUAL_MODE_PET.equalsIgnoreCase(config.getVoiceVisualMode());
+    }
+
+    private void releasePetViews() {
+        if (heroPet != null) {
+            heroPet.release();
+            heroPet = null;
+        }
+        if (standByOverlay != null) {
+            standByOverlay.release();
+        }
+    }
+
     private void syncOrbAnimationStates() {
         boolean headless = deviceProfile != null && deviceProfile.isHeadless;
+        boolean petMode = isPetVisualSelected();
         if (heroOrb != null) {
-            heroOrb.setPaused(headless || standByActive || activeTab != TAB_VOICE);
+            heroOrb.setPaused(headless || standByActive || activeTab != TAB_VOICE || petMode);
+        }
+        if (heroPet != null) {
+            heroPet.setPaused(headless || standByActive || activeTab != TAB_VOICE || !petMode);
         }
         if (standByOverlay != null) {
             standByOverlay.setPaused(headless || !standByActive);
         }
     }
 
+    private void applyVoiceVisualModeNow() {
+        boolean petMode = isPetVisualSelected();
+        if (heroOrb != null) {
+            heroOrb.setVisibility(petMode ? View.GONE : View.VISIBLE);
+        }
+        if (heroPet != null) {
+            heroPet.setVisibility(petMode ? View.VISIBLE : View.GONE);
+        }
+        styleSegment(tvStageVisualOrb, !petMode);
+        styleSegment(tvStageVisualPet, petMode);
+        styleSegment(tvSettingsVisualOrb, !petMode);
+        styleSegment(tvSettingsVisualPet, petMode);
+        if (standByOverlay != null) {
+            standByOverlay.setVoiceVisualMode(config.getVoiceVisualMode());
+        }
+        syncOrbAnimationStates();
+        scheduleUiRefresh();
+    }
+
     private void rebuildFullUi() {
         dismissActiveDialog();
+        releasePetViews();
 
         String savedDraft = "";
         int savedSel = 0;
@@ -516,6 +620,7 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             @Override public void onMediaNext() { if (gatewayService != null) gatewayService.triggerMediaCommand("下一首"); }
             @Override public void onMediaTogglePause() { triggerMusicPlayPauseToggle(); }
         });
+        standByOverlay.setVoiceVisualMode(config.getVoiceVisualMode());
         standByOverlay.setVisibility(standByActive ? View.VISIBLE : View.GONE);
         rootFrame.addView(standByOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -554,6 +659,7 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
         setContentView(rootFrame);
         updateKeepScreenOnFlag();
         selectTab(activeTab);
+        applyVoiceVisualModeNow();
         renderWholeHomeRoomCards(latestRoomSummaries);
     }
 
@@ -904,11 +1010,47 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
         orbStageContainer.setOrientation(LinearLayout.VERTICAL);
         orbStageContainer.setGravity(Gravity.CENTER);
 
-        heroOrb = new ParticleOrbView(this);
-        heroOrb.setLightTheme(theme.isLight);
-        int initialOrbDp = deviceProfile.compactSquare ? 156 : (deviceProfile.dualPane ? 268 : 236);
-        LinearLayout.LayoutParams orbLp = new LinearLayout.LayoutParams(dp(initialOrbDp), dp(initialOrbDp));
-        heroOrb.setOnClickListener(new View.OnClickListener() {
+        final boolean petAvailable = isPetFeatureAvailable();
+        tvStageVisualOrb = null;
+        tvStageVisualPet = null;
+        if (petAvailable) {
+            LinearLayout visualToggle = buildAppleSegmentedTrack();
+            LinearLayout.LayoutParams vtLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            vtLp.bottomMargin = dp(deviceProfile.compactSquare ? 6 : 10);
+
+            tvStageVisualOrb = buildSegmentPill(tr("visual_mode_orb"), new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (!PetConfigStore.VISUAL_MODE_ORB.equalsIgnoreCase(config.getVoiceVisualMode())) {
+                        config.setVoiceVisualMode(PetConfigStore.VISUAL_MODE_ORB);
+                        applyVoiceVisualModeNow();
+                    }
+                }
+            });
+            tvStageVisualPet = buildSegmentPill(tr("visual_mode_pet"), new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (!PetConfigStore.VISUAL_MODE_PET.equalsIgnoreCase(config.getVoiceVisualMode())) {
+                        config.setVoiceVisualMode(PetConfigStore.VISUAL_MODE_PET);
+                        applyVoiceVisualModeNow();
+                    }
+                }
+            });
+            int segPadH = dp(12);
+            int segPadV = dp(5);
+            tvStageVisualOrb.setMinHeight(dp(30));
+            tvStageVisualPet.setMinHeight(dp(30));
+            tvStageVisualOrb.setPadding(segPadH, segPadV, segPadH, segPadV);
+            tvStageVisualPet.setPadding(segPadH, segPadV, segPadH, segPadV);
+            tvStageVisualOrb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            tvStageVisualPet.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            visualToggle.addView(tvStageVisualOrb);
+            visualToggle.addView(tvStageVisualPet);
+            orbStageContainer.addView(visualToggle, vtLp);
+        }
+
+        View.OnClickListener heroClickListener = new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 if (gatewayService == null) return;
@@ -918,8 +1060,8 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
                     etComposer.requestFocus();
                 }
             }
-        });
-        heroOrb.setOnLongClickListener(new View.OnLongClickListener() {
+        };
+        View.OnLongClickListener heroLongClickListener = new View.OnLongClickListener() {
             @Override
             public boolean onLongClick(View v) {
                 if (gatewayService != null) {
@@ -927,8 +1069,30 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
                 }
                 return true;
             }
-        });
-        orbStageContainer.addView(heroOrb, orbLp);
+        };
+
+        heroVisualHost = new FrameLayout(this);
+        heroOrb = new ParticleOrbView(this);
+        heroOrb.setLightTheme(theme.isLight);
+        int initialOrbDp = deviceProfile.compactSquare ? 156 : (deviceProfile.dualPane ? 268 : 236);
+        LinearLayout.LayoutParams orbLp = new LinearLayout.LayoutParams(dp(initialOrbDp), dp(initialOrbDp));
+        heroOrb.setOnClickListener(heroClickListener);
+        heroOrb.setOnLongClickListener(heroLongClickListener);
+        heroVisualHost.addView(heroOrb, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        if (petAvailable) {
+            heroPet = new PetSpriteView(this);
+            heroPet.setClickable(true);
+            heroPet.setFocusable(true);
+            heroPet.setOnClickListener(heroClickListener);
+            heroPet.setOnLongClickListener(heroLongClickListener);
+            heroVisualHost.addView(heroPet, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            heroPet = null;
+        }
+        orbStageContainer.addView(heroVisualHost, orbLp);
 
         tvOrbState = new TextView(this);
         tvOrbState.setText(tr("state_idle"));
@@ -1224,11 +1388,12 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
         } else {
             targetOrbDp = deviceProfile.compactSquare ? 156 : (deviceProfile.dualPane ? 268 : 236);
         }
-        ViewGroup.LayoutParams lp = heroOrb.getLayoutParams();
+        View targetHost = heroVisualHost != null ? heroVisualHost : heroOrb;
+        ViewGroup.LayoutParams lp = targetHost.getLayoutParams();
         if (lp != null) {
             lp.width = dp(targetOrbDp);
             lp.height = dp(targetOrbDp);
-            heroOrb.setLayoutParams(lp);
+            targetHost.setLayoutParams(lp);
         }
 
         if (voiceActionRow != null) {
@@ -2493,8 +2658,7 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
 
         final EditText etToken = UiTheme.themedEditText(this, theme,
                 tr("settings_profile_token_hint"), config.getBearerTokenForHost(room.host));
-        etToken.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-        etToken.setSingleLine(true);
+        configureTokenEditText(etToken);
         form.addView(etToken);
 
         final TextView tvStatus = new TextView(this);
@@ -2771,11 +2935,27 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
     private void ensureWebViewLoaded() { ensureWebViewLoaded(false); }
 
     private void ensureWebViewLoaded(boolean forceReload) {
-        String url = config.getWebConsoleUrl();
-        if (tvConsoleUrl != null) {
-            tvConsoleUrl.setText(url.isEmpty() ? tr("status_unconfigured") : url);
-        }
+        final String activeHost = config.getCoreHost();
+        final int activeWebPort = config.getWebPort();
+        final String url = activeHost.isEmpty()
+                ? ""
+                : "http://" + DeviceRoutingPolicy.formatHostForUrl(activeHost) + ":" + activeWebPort + "/";
         if (url.isEmpty()) {
+            if (tvConsoleUrl != null) {
+                tvConsoleUrl.setText(tr("status_unconfigured"));
+            }
+            consoleLoadGen.incrementAndGet();
+            lastLoadedWebUrl = "";
+            lastLoadedWebToken = "";
+            lastLoadedWebCoreId = "";
+            if (webView != null) {
+                try {
+                    webView.stopLoading();
+                    clearConsoleHistoryOnBlank = true;
+                    webView.loadUrl("about:blank");
+                } catch (Throwable ignored) {
+                }
+            }
             if (webViewHost != null) {
                 webViewHost.removeAllViews();
                 TextView empty = new TextView(this);
@@ -2791,17 +2971,33 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             try {
                 webView = new WebView(this);
                 webView.setBackgroundColor(theme.bgRoot);
-                WebSettings ws = webView.getSettings();
-                ws.setJavaScriptEnabled(true);
-                ws.setDomStorageEnabled(true);
-                ws.setCacheMode(WebSettings.LOAD_DEFAULT);
-                ws.setUseWideViewPort(true);
-                ws.setLoadWithOverviewMode(true);
+                hardenWebViewSettings(webView.getSettings());
                 webView.setWebChromeClient(new WebChromeClient());
                 webView.setWebViewClient(new WebViewClient() {
+                    @SuppressWarnings("deprecation")
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView view, String targetUrl) {
+                        return handleConsoleNavigation(targetUrl, true);
+                    }
+
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                        String targetUrl = (request != null && request.getUrl() != null)
+                                ? request.getUrl().toString() : "";
+                        boolean isMainFrame = request == null || request.isForMainFrame();
+                        return handleConsoleNavigation(targetUrl, isMainFrame);
+                    }
+
                     @Override
                     public void onPageFinished(WebView view, String loadedUrl) {
                         super.onPageFinished(view, loadedUrl);
+                        if ("about:blank".equals(loadedUrl)) {
+                            if (clearConsoleHistoryOnBlank && view != null) {
+                                clearConsoleHistoryOnBlank = false;
+                                view.clearHistory();
+                            }
+                            return;
+                        }
                         injectConsoleTokenIfOriginMatches(view, loadedUrl);
                     }
                 });
@@ -2809,6 +3005,9 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
                 webViewHost.addView(webView, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             } catch (Throwable t) {
+                if (tvConsoleUrl != null) {
+                    tvConsoleUrl.setText(url);
+                }
                 webViewHost.removeAllViews();
                 TextView fallback = new TextView(this);
                 fallback.setText(tr("console_unavailable"));
@@ -2826,52 +3025,305 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             webViewHost.addView(webView, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
-        String activeToken = config.getBearerToken();
-        if (webView != null && (forceReload || !url.equals(lastLoadedWebUrl) || !activeToken.equals(lastLoadedWebToken))) {
+        if (webView == null) {
+            return;
+        }
+        final String activeToken = config.getBearerToken();
+        final String rawExpectedCoreId = config.getActiveCoreId();
+        final String expectedCoreId = rawExpectedCoreId != null ? rawExpectedCoreId.trim() : "";
+        final String expectedOrigin = normalizedOrigin(url);
+
+        boolean needsLoad = forceReload
+                || !url.equals(lastLoadedWebUrl)
+                || !activeToken.equals(lastLoadedWebToken)
+                || !expectedCoreId.equalsIgnoreCase(lastLoadedWebCoreId);
+        if (!needsLoad) {
+            return;
+        }
+
+        final long gen = consoleLoadGen.incrementAndGet();
+        DeviceRoutingPolicy.WebConsolePreloadDecision initialDecision =
+                DeviceRoutingPolicy.decideWebConsolePreload(url, expectedCoreId, null);
+        if (initialDecision == DeviceRoutingPolicy.WebConsolePreloadDecision.BLOCK_INVALID_URL) {
+            lastLoadedWebUrl = "";
+            lastLoadedWebToken = "";
+            lastLoadedWebCoreId = "";
+            webView.stopLoading();
+            clearConsoleHistoryOnBlank = true;
+            webView.loadUrl("about:blank");
+            if (tvConsoleUrl != null) {
+                tvConsoleUrl.setText(tr("console_core_id_blocked_status"));
+            }
+            return;
+        }
+        if (initialDecision == DeviceRoutingPolicy.WebConsolePreloadDecision.ALLOW_LOAD) {
+            if (tvConsoleUrl != null) {
+                tvConsoleUrl.setText(url);
+            }
             lastLoadedWebUrl = url;
             lastLoadedWebToken = activeToken;
+            lastLoadedWebCoreId = expectedCoreId;
+            clearConsoleHistoryOnBlank = false;
             webView.loadUrl(url);
+            return;
+        }
+
+        // H-1 Pre-Load core_id Gate: NEVER call webView.loadUrl(url) until an uncached live
+        // GET /api/v0/auth probe confirms the responding host matches the pinned core_id.
+        if (tvConsoleUrl != null) {
+            tvConsoleUrl.setText(tr("console_verifying") + " · " + url);
+        }
+        final WebView targetView = webView;
+        Thread verifier = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final boolean verified = CoreApiClient.probeCoreHttp(
+                        activeHost, activeWebPort, expectedCoreId, 1500);
+                if (!verified) {
+                    CoreApiClient.clearVerifiedCoreIdentityCache();
+                }
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || isDestroyed() || webView != targetView) {
+                            return;
+                        }
+                        String currentUrl = config.getWebConsoleUrl();
+                        String currentHost = config.getCoreHost();
+                        int currentWebPort = config.getWebPort();
+                        String rawCurrentCoreId = config.getActiveCoreId();
+                        String currentCoreId = rawCurrentCoreId != null ? rawCurrentCoreId.trim() : "";
+                        if (!DeviceRoutingPolicy.shouldApplyConsolePreloadResult(
+                                gen, consoleLoadGen.get(),
+                                url, currentUrl,
+                                activeHost, currentHost,
+                                activeWebPort, currentWebPort,
+                                expectedCoreId, currentCoreId)) {
+                            return;
+                        }
+
+                        DeviceRoutingPolicy.WebConsolePreloadDecision decision =
+                                DeviceRoutingPolicy.decideWebConsolePreload(
+                                        url, expectedCoreId, Boolean.valueOf(verified));
+                        if (decision == DeviceRoutingPolicy.WebConsolePreloadDecision.ALLOW_LOAD) {
+                            if (tvConsoleUrl != null) {
+                                tvConsoleUrl.setText(url);
+                            }
+                            lastLoadedWebUrl = url;
+                            lastLoadedWebToken = config.getBearerToken();
+                            lastLoadedWebCoreId = expectedCoreId;
+                            clearConsoleHistoryOnBlank = false;
+                            targetView.loadUrl(url);
+                        } else {
+                            // Fail closed BEFORE any navigation: purge persisted origin WebStorage
+                            // (including localStorage['hm.api.token']), clear loaded state, load
+                            // about:blank (and prune history on commit), and refuse loadUrl(url).
+                            blockAndPurgeConsoleView(
+                                    targetView, url, expectedOrigin, activeTab == TAB_CONSOLE);
+                        }
+                    }
+                });
+            }
+        }, "hm-console-preload-verify");
+        verifier.setDaemon(true);
+        verifier.start();
+    }
+
+    private void blockAndPurgeConsoleView(
+            WebView targetView, String blockedUrl, String expectedOrigin, boolean showToast) {
+        if (targetView != null) {
+            targetView.stopLoading();
+            if (!expectedOrigin.isEmpty() && expectedOrigin.equals(normalizedOrigin(targetView.getUrl()))) {
+                clearConsoleTokenJsNoReload(targetView);
+            }
+        }
+        purgeConsoleOriginWebStorage(blockedUrl);
+        lastLoadedWebUrl = "";
+        lastLoadedWebToken = "";
+        lastLoadedWebCoreId = "";
+        if (targetView != null) {
+            clearConsoleHistoryOnBlank = true;
+            targetView.loadUrl("about:blank");
+        }
+        if (tvConsoleUrl != null) {
+            tvConsoleUrl.setText(tr("console_core_id_blocked_status") + " · " + blockedUrl);
+        }
+        if (showToast) {
+            Toast.makeText(MainActivity.this,
+                    tr("console_core_id_blocked_toast"),
+                    Toast.LENGTH_LONG).show();
         }
     }
 
-    private static String normalizedOrigin(String rawUrl) {
-        if (rawUrl == null || rawUrl.trim().isEmpty()) {
-            return "";
+    private static void purgeConsoleOriginWebStorage(String rawUrl) {
+        List<String> origins = DeviceRoutingPolicy.webStorageOriginsToDelete(rawUrl);
+        for (String origin : origins) {
+            try {
+                WebStorage.getInstance().deleteOrigin(origin);
+            } catch (Throwable ignored) {
+            }
         }
-        try {
-            java.net.URI u = new java.net.URI(rawUrl.trim());
-            String scheme = u.getScheme() != null ? u.getScheme().toLowerCase(java.util.Locale.US) : "";
-            String host = u.getHost() != null ? u.getHost().toLowerCase(java.util.Locale.US) : "";
-            if (scheme.isEmpty() || host.isEmpty()) {
-                return "";
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void hardenWebViewSettings(WebSettings ws) {
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setCacheMode(WebSettings.LOAD_DEFAULT);
+        ws.setUseWideViewPort(true);
+        ws.setLoadWithOverviewMode(true);
+        ws.setAllowFileAccess(false);
+        ws.setAllowContentAccess(false);
+        ws.setAllowFileAccessFromFileURLs(false);
+        ws.setAllowUniversalAccessFromFileURLs(false);
+        ws.setGeolocationEnabled(false);
+        ws.setSaveFormData(false);
+    }
+
+    private boolean handleConsoleNavigation(String targetUrl, boolean isMainFrame) {
+        DeviceRoutingPolicy.WebNavigationAction action =
+                DeviceRoutingPolicy.decideWebConsoleNavigation(config.getWebConsoleUrl(), targetUrl);
+        if (action == DeviceRoutingPolicy.WebNavigationAction.ALLOW_IN_WEBVIEW) {
+            return false;
+        }
+        if (isMainFrame && action == DeviceRoutingPolicy.WebNavigationAction.OPEN_EXTERNAL_BROWSER) {
+            AppUpdater.openDownloadInBrowser(MainActivity.this, targetUrl);
+        }
+        return true;
+    }
+
+    private static String normalizedOrigin(String rawUrl) {
+        return DeviceRoutingPolicy.normalizedOrigin(rawUrl);
+    }
+
+    private void clearConsoleOriginStorage(String host, int webPort) {
+        if (host == null || host.trim().isEmpty()) {
+            return;
+        }
+        int validPort = GatewayConfig.validatePort(webPort, 8930);
+        String originUrl = "http://" + DeviceRoutingPolicy.formatHostForUrl(host.trim()) + ":" + validPort + "/";
+        String origin = normalizedOrigin(originUrl);
+        if (!origin.isEmpty()) {
+            purgeConsoleOriginWebStorage(originUrl);
+            if (webView != null) {
+                String currentOrigin = normalizedOrigin(webView.getUrl());
+                if (origin.equals(currentOrigin)) {
+                    executeConsoleTokenJs(webView, "");
+                }
             }
-            int port = u.getPort();
-            if (port < 0) {
-                port = "https".equals(scheme) ? 443 : 80;
-            }
-            return scheme + "://" + host + ":" + port;
-        } catch (Throwable ignored) {
-            return "";
+        }
+    }
+
+    private static void configureTokenEditText(EditText etToken) {
+        etToken.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        etToken.setSingleLine(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            etToken.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         }
     }
 
     /**
      * Seeds or clears {@code window.localStorage['hm.api.token']} ONLY when the WebView is on
-     * the currently selected Core's exact normalized origin (scheme + host + port), reloading once
-     * if the stored token changed so the Vue Console unlocks automatically with the Android app's
-     * paired Bearer token (P1-15). When Android has no saved token for the active Core, any token
-     * entered directly inside the Web Console is preserved unless Android previously injected one.
+     * the currently selected Core's exact normalized origin (scheme + host + port) AND, when
+     * injecting a token for a Core with a pinned {@code core_id}, only after live identity
+     * verification confirms the responding Core matches {@code core_id} (H-1).
      */
-    private void injectConsoleTokenIfOriginMatches(WebView view, String loadedUrl) {
+    private void injectConsoleTokenIfOriginMatches(final WebView view, final String loadedUrl) {
         if (view == null || loadedUrl == null || loadedUrl.isEmpty()) {
             return;
         }
-        String expectedOrigin = normalizedOrigin(config.getWebConsoleUrl());
-        String actualOrigin = normalizedOrigin(loadedUrl);
+        final String activeHost = config.getCoreHost();
+        final int activeWebPort = config.getWebPort();
+        final String activeConsoleUrl = activeHost.isEmpty()
+                ? ""
+                : "http://" + DeviceRoutingPolicy.formatHostForUrl(activeHost) + ":" + activeWebPort + "/";
+        final String expectedOrigin = normalizedOrigin(activeConsoleUrl);
+        final String actualOrigin = normalizedOrigin(loadedUrl);
         if (expectedOrigin.isEmpty() || !expectedOrigin.equals(actualOrigin)) {
             return;
         }
-        String desired = config.getBearerToken();
+        final String desired = CoreApiClient.sanitizeBearerToken(config.getBearerToken());
+        if (desired.isEmpty()) {
+            executeConsoleTokenJs(view, "");
+            return;
+        }
+        final String expectedCoreId = config.getActiveCoreId();
+        if (expectedCoreId == null || expectedCoreId.isEmpty()) {
+            executeConsoleTokenJs(view, desired);
+            return;
+        }
+        Thread verifier = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final boolean verified = CoreApiClient.verifyCoreIdentityForToken(
+                        activeHost, activeWebPort, expectedCoreId, 1500);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || isDestroyed() || webView != view) {
+                            return;
+                        }
+                        if (!verified) {
+                            // Fail closed: purge origin storage WITHOUT reloading the untrusted
+                            // page, and blank/clear history if the view is still on that origin.
+                            CoreApiClient.clearVerifiedCoreIdentityCache();
+                            String currentOrigin = normalizedOrigin(view.getUrl());
+                            if (expectedOrigin.equals(currentOrigin)) {
+                                clearConsoleTokenJsNoReload(view);
+                            }
+                            purgeConsoleOriginWebStorage(loadedUrl);
+                            if (expectedOrigin.equals(currentOrigin)) {
+                                lastLoadedWebUrl = "";
+                                lastLoadedWebToken = "";
+                                lastLoadedWebCoreId = "";
+                                view.stopLoading();
+                                clearConsoleHistoryOnBlank = true;
+                                view.loadUrl("about:blank");
+                                if (tvConsoleUrl != null
+                                        && expectedOrigin.equals(normalizedOrigin(config.getWebConsoleUrl()))) {
+                                    tvConsoleUrl.setText(tr("console_core_id_blocked_status") + " · " + activeConsoleUrl);
+                                }
+                            }
+                            return;
+                        }
+                        String currentOrigin = normalizedOrigin(view.getUrl());
+                        if (!expectedOrigin.equals(currentOrigin)
+                                || !expectedOrigin.equals(normalizedOrigin(config.getWebConsoleUrl()))) {
+                            return;
+                        }
+                        if (!desired.equals(CoreApiClient.sanitizeBearerToken(config.getBearerToken()))) {
+                            return;
+                        }
+                        executeConsoleTokenJs(view, desired);
+                    }
+                });
+            }
+        }, "hm-console-id-verify");
+        verifier.setDaemon(true);
+        verifier.start();
+    }
+
+    private static void clearConsoleTokenJsNoReload(WebView view) {
+        if (view == null) {
+            return;
+        }
+        String js = "(function(){try{"
+                + "window.localStorage.removeItem('hm.api.token');"
+                + "window.localStorage.removeItem('hm.android.injected');"
+                + "}catch(e){}})();";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            view.evaluateJavascript(js, null);
+        } else {
+            view.loadUrl("javascript:" + js);
+        }
+    }
+
+    private static void executeConsoleTokenJs(WebView view, String desired) {
+        if (view == null) {
+            return;
+        }
         String desiredJson = homes.mymate.gateway.protocol.MiniJson.stringify(desired != null ? desired : "");
         String js = "(function(){try{"
                 + "var k='hm.api.token',m='hm.android.injected';"
@@ -2960,6 +3412,9 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             @Override
             public void onClick(View v) {
                 config.setLanguage(I18n.LANG_ZH);
+                if (gatewayService != null) {
+                    gatewayService.refreshNotificationLanguage();
+                }
                 rebuildFullUi();
                 scheduleUiRefresh();
             }
@@ -2968,6 +3423,9 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             @Override
             public void onClick(View v) {
                 config.setLanguage(I18n.LANG_EN);
+                if (gatewayService != null) {
+                    gatewayService.refreshNotificationLanguage();
+                }
                 rebuildFullUi();
                 scheduleUiRefresh();
             }
@@ -2995,6 +3453,156 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
                     @Override public void onClick(View v) { showIdentityEditDialog(); }
                 }));
         body.addView(devCard);
+
+        // 1b. Xiao Rui Pixel Pet & Floating Overlay (hidden completely on slim APKs)
+        tvSettingsVisualOrb = null;
+        tvSettingsVisualPet = null;
+        swFloatingPet = null;
+        floatingPetSubOptions = null;
+        if (isPetFeatureAvailable()) {
+            body.addView(UiTheme.sectionHeading(this, theme, tr("settings_pet_title")));
+            LinearLayout petCard = UiTheme.insetGroupCard(this, theme, 16, 14);
+
+            TextView tvVisLbl = new TextView(this);
+            tvVisLbl.setText(tr("visual_mode_title"));
+            tvVisLbl.setTextColor(theme.textSecondary);
+            tvVisLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            petCard.addView(tvVisLbl);
+
+            LinearLayout visRow = buildAppleSegmentedTrack();
+            LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            vLp.topMargin = dp(6);
+            vLp.bottomMargin = dp(10);
+            tvSettingsVisualOrb = buildSegmentPill(tr("visual_mode_orb"), new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    config.setVoiceVisualMode(PetConfigStore.VISUAL_MODE_ORB);
+                    applyVoiceVisualModeNow();
+                }
+            });
+            tvSettingsVisualPet = buildSegmentPill(tr("visual_mode_pet"), new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    config.setVoiceVisualMode(PetConfigStore.VISUAL_MODE_PET);
+                    applyVoiceVisualModeNow();
+                }
+            });
+            boolean petModeNow = isPetVisualSelected();
+            styleSegment(tvSettingsVisualOrb, !petModeNow);
+            styleSegment(tvSettingsVisualPet, petModeNow);
+            visRow.addView(tvSettingsVisualOrb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            visRow.addView(tvSettingsVisualPet, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            petCard.addView(visRow, vLp);
+
+            // Hide floating overlay settings on headless speakers (e.g. Phicomm R1) and Kiosk 86 wall panels
+            boolean allowFloating = PetConfigStore.shouldAllowFloatingPet(
+                    deviceProfile.effectiveFormFactor.id, config.isKioskHomeEnabled(), true);
+            if (allowFloating) {
+                petCard.addView(UiTheme.hairlineDivider(this, theme));
+                boolean floatingEffective = config.isFloatingPetEnabled() && FloatingPetController.canDrawOverlays(this);
+                swFloatingPet = addSwitchRow(petCard, tr("settings_floating_pet"), floatingEffective,
+                        new CompoundButton.OnCheckedChangeListener() {
+                            @Override
+                            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                                if (updatingFloatingSwitch) {
+                                    return;
+                                }
+                                if (isChecked) {
+                                    if (FloatingPetController.canDrawOverlays(MainActivity.this)) {
+                                        config.setFloatingPetEnabled(true);
+                                        if (floatingPetSubOptions != null) {
+                                            floatingPetSubOptions.setVisibility(View.VISIBLE);
+                                        }
+                                        if (gatewayService != null) {
+                                            gatewayService.syncFloatingPetState();
+                                        }
+                                    } else {
+                                        updatingFloatingSwitch = true;
+                                        buttonView.setChecked(false);
+                                        updatingFloatingSwitch = false;
+                                        requestOverlayPermissionWithDialog();
+                                    }
+                                } else {
+                                    config.setFloatingPetEnabled(false);
+                                    if (floatingPetSubOptions != null) {
+                                        floatingPetSubOptions.setVisibility(View.GONE);
+                                    }
+                                    if (gatewayService != null) {
+                                        gatewayService.syncFloatingPetState(true);
+                                    }
+                                }
+                            }
+                        });
+
+                TextView tvFloatDesc = new TextView(this);
+                tvFloatDesc.setText(tr("settings_floating_pet_desc"));
+                tvFloatDesc.setTextColor(theme.textMuted);
+                tvFloatDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                LinearLayout.LayoutParams fdLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                fdLp.bottomMargin = dp(6);
+                petCard.addView(tvFloatDesc, fdLp);
+
+                floatingPetSubOptions = new LinearLayout(this);
+                floatingPetSubOptions.setOrientation(LinearLayout.VERTICAL);
+                floatingPetSubOptions.setVisibility(floatingEffective ? View.VISIBLE : View.GONE);
+
+                floatingPetSubOptions.addView(UiTheme.hairlineDivider(this, theme));
+                TextView tvTapLbl = new TextView(this);
+                tvTapLbl.setText(tr("settings_floating_tap_action"));
+                tvTapLbl.setTextColor(theme.textSecondary);
+                tvTapLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                LinearLayout.LayoutParams tlLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                tlLp.topMargin = dp(10);
+                floatingPetSubOptions.addView(tvTapLbl, tlLp);
+
+                LinearLayout tapRow = buildAppleSegmentedTrack();
+                LinearLayout.LayoutParams tapRowLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                tapRowLp.topMargin = dp(6);
+                tapRowLp.bottomMargin = dp(10);
+                final TextView[] tapSegRefs = new TextView[2];
+                tapSegRefs[0] = buildSegmentPill(tr("settings_floating_tap_half"), new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        config.setFloatingPetTapAction(PetConfigStore.TAP_ACTION_HALF_DUPLEX);
+                        styleSegment(tapSegRefs[0], true);
+                        styleSegment(tapSegRefs[1], false);
+                    }
+                });
+                tapSegRefs[1] = buildSegmentPill(tr("settings_floating_tap_full"), new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        config.setFloatingPetTapAction(PetConfigStore.TAP_ACTION_FULL_DUPLEX);
+                        styleSegment(tapSegRefs[0], false);
+                        styleSegment(tapSegRefs[1], true);
+                    }
+                });
+                boolean tapFull = PetConfigStore.TAP_ACTION_FULL_DUPLEX.equalsIgnoreCase(config.getFloatingPetTapAction());
+                styleSegment(tapSegRefs[0], !tapFull);
+                styleSegment(tapSegRefs[1], tapFull);
+                tapRow.addView(tapSegRefs[0], new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                tapRow.addView(tapSegRefs[1], new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                floatingPetSubOptions.addView(tapRow, tapRowLp);
+
+                floatingPetSubOptions.addView(UiTheme.hairlineDivider(this, theme));
+                addSwitchRow(floatingPetSubOptions, tr("settings_floating_bubble"), config.isFloatingPetBubbleEnabled(),
+                        new CompoundButton.OnCheckedChangeListener() {
+                            @Override
+                            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                                config.setFloatingPetBubbleEnabled(isChecked);
+                                if (gatewayService != null) {
+                                    gatewayService.notifyFloatingPetConfigChanged();
+                                }
+                            }
+                        });
+                petCard.addView(floatingPetSubOptions);
+            }
+
+            body.addView(petCard);
+        }
 
         // 2. Multi-Core Server Profiles
         body.addView(UiTheme.sectionHeading(this, theme, tr("settings_profiles_title")));
@@ -3267,6 +3875,79 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
                     PackageManager.DONT_KILL_APP);
         } catch (Throwable ignored) {
         }
+        if (gatewayService != null) {
+            gatewayService.syncFloatingPetState();
+        }
+        if (isPetFeatureAvailable()) {
+            rebuildFullUi();
+            scheduleUiRefresh();
+        }
+    }
+
+    private void requestOverlayPermissionWithDialog() {
+        showTrackedDialog(UiTheme.dialog(this, theme)
+                .setTitle(tr("settings_floating_perm_title"))
+                .setMessage(tr("settings_floating_perm_msg"))
+                .setPositiveButton(tr("settings_floating_perm_go"), new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        pendingOverlayPermissionEnable = true;
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            try {
+                                Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:" + getPackageName()));
+                                startActivity(intent);
+                            } catch (Throwable ignored) {
+                                try {
+                                    startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+                                } catch (Throwable ignored2) {
+                                }
+                            }
+                        }
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .create());
+    }
+
+    private void handleOverlayPermissionReturnIfNeeded() {
+        if (!isPetFeatureAvailable()) {
+            pendingOverlayPermissionEnable = false;
+            return;
+        }
+        boolean canDraw = FloatingPetController.canDrawOverlays(this);
+        if (pendingOverlayPermissionEnable) {
+            pendingOverlayPermissionEnable = false;
+            if (canDraw) {
+                config.setFloatingPetEnabled(true);
+                syncFloatingSwitchUi(true);
+                if (gatewayService != null) {
+                    gatewayService.syncFloatingPetState();
+                }
+            } else {
+                config.setFloatingPetEnabled(false);
+                syncFloatingSwitchUi(false);
+                Toast.makeText(this, tr("settings_floating_perm_denied"), Toast.LENGTH_SHORT).show();
+            }
+        } else if (config.isFloatingPetEnabled() && !canDraw) {
+            syncFloatingSwitchUi(false);
+            if (gatewayService != null) {
+                gatewayService.syncFloatingPetState(true);
+            }
+        } else {
+            syncFloatingSwitchUi(config.isFloatingPetEnabled() && canDraw);
+        }
+    }
+
+    private void syncFloatingSwitchUi(boolean checked) {
+        if (swFloatingPet != null) {
+            updatingFloatingSwitch = true;
+            swFloatingPet.setChecked(checked);
+            updatingFloatingSwitch = false;
+        }
+        if (floatingPetSubOptions != null) {
+            floatingPetSubOptions.setVisibility(checked ? View.VISIBLE : View.GONE);
+        }
     }
 
     private static final class SliderWidgets {
@@ -3444,6 +4125,10 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
                                         @Override
                                         public void onClick(DialogInterface dialog, int which) {
                                             if (config.deleteServerProfile(p.host)) {
+                                                clearConsoleOriginStorage(p.host, p.webPort);
+                                                for (String alt : p.alternateHosts) {
+                                                    clearConsoleOriginStorage(alt, p.webPort);
+                                                }
                                                 if (gatewayService != null) gatewayService.reloadConfigAndReconnect();
                                                 refreshProfilesList();
                                                 scheduleUiRefresh();
@@ -3596,6 +4281,7 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
         form.addView(etWebPort);
         final EditText etToken = UiTheme.themedEditText(this, theme, tr("settings_profile_token_hint"),
                 editing != null ? editing.bearerToken : "");
+        configureTokenEditText(etToken);
         form.addView(etToken);
 
         final Switch swManageOnly = new Switch(this);
@@ -3614,19 +4300,28 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
                 .setPositiveButton(tr("settings_save_reconnect"), new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        String host = etHost.getText().toString().trim();
+                        String host = GatewayConfig.normalizeAndValidateHost(etHost.getText().toString());
                         if (host.isEmpty()) {
+                            Toast.makeText(MainActivity.this, tr("settings_profile_host_hint"), Toast.LENGTH_SHORT).show();
                             return;
                         }
                         String name = etName.getText().toString().trim();
-                        int gw = parseIntSafe(etGwPort.getText().toString(), 8932);
-                        int web = parseIntSafe(etWebPort.getText().toString(), 8930);
+                        int gw = GatewayConfig.validatePort(parseIntSafe(etGwPort.getText().toString(), 8932), 8932);
+                        int web = GatewayConfig.validatePort(parseIntSafe(etWebPort.getText().toString(), 8930), 8930);
                         String tok = CoreApiClient.sanitizeBearerToken(etToken.getText().toString());
                         Boolean manageOnly = Boolean.valueOf(swManageOnly.isChecked());
+                        boolean tokenCleared = editing != null && !editing.bearerToken.isEmpty() && tok.isEmpty();
                         if (editing != null) {
                             config.updateServerProfile(editing.host, name.isEmpty() ? host : name, host, gw, web, tok, manageOnly);
                         } else {
                             config.upsertProfileAndSelect(name.isEmpty() ? host : name, host, gw, web, tok, null, null, manageOnly);
+                        }
+                        if (tokenCleared) {
+                            clearConsoleOriginStorage(editing.host, editing.webPort);
+                            for (String alt : editing.alternateHosts) {
+                                clearConsoleOriginStorage(alt, editing.webPort);
+                            }
+                            clearConsoleOriginStorage(host, web);
                         }
                         boolean needsCoreIdPin = !tok.isEmpty()
                                 && (editing == null || editing.coreId.isEmpty() || !editing.matchesHost(host));
@@ -3669,6 +4364,9 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         config.setDeviceProfileId(values[which].id);
+                        if (gatewayService != null) {
+                            gatewayService.syncFloatingPetState();
+                        }
                         rebuildFullUi();
                         scheduleUiRefresh();
                     }
@@ -3892,10 +4590,22 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             connectionDotBg.setColor(dotColor);
         }
 
-        // Home Stage: Orb + Automatic Music Immersion Transition
+        // Home Stage: Orb / Xiao Rui Pixel Pet + Automatic Music Immersion Transition
         String stateLabel = formatAssistantState(voiceConnected, manageOnline, muted, state, musicActive);
         if (heroOrb != null) {
             heroOrb.updateState(anyOnline, muted, state, musicActive, rms);
+        }
+        if (heroPet != null && isPetVisualSelected()) {
+            PetVisualState petState = PetStateArbitrator.arbitrateState(new PetStateArbitrator.Input(
+                    false, anyOnline, muted, state, musicActive, false, false,
+                    null, null, System.currentTimeMillis()));
+            heroPet.setVisualState(petState);
+        }
+        if (!pendingOverlayPermissionEnable && swFloatingPet != null) {
+            boolean expectedFloating = config.isFloatingPetEnabled() && FloatingPetController.canDrawOverlays(this);
+            if (swFloatingPet.isChecked() != expectedFloating) {
+                syncFloatingSwitchUi(expectedFloating);
+            }
         }
         setTextIfChanged(tvOrbState, stateLabel);
         if (muted != lastMuteRendered) {

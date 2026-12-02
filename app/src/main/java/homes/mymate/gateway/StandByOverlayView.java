@@ -15,6 +15,12 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
+import homes.mymate.gateway.pet.AssetPetSkinProvider;
+import homes.mymate.gateway.pet.PetConfigStore;
+import homes.mymate.gateway.pet.PetSpriteView;
+import homes.mymate.gateway.pet.PetStateArbitrator;
+import homes.mymate.gateway.pet.PetVisualState;
+
 /**
  * Full-Screen Ambient / Bedside StandBy Clock Overlay (v2.0).
  *
@@ -43,6 +49,9 @@ public final class StandByOverlayView extends FrameLayout {
     private final android.widget.ImageView btnPlayPause;
     private boolean lastMusicPlayingRendered = true;
     private final ParticleOrbView orbView;
+    private final PetSpriteView petView;
+    private boolean usePetVisual = false;
+    private boolean paused = true;
     private final TextView tvExit;
     private final FrameLayout.LayoutParams exitLp;
 
@@ -84,22 +93,42 @@ public final class StandByOverlayView extends FrameLayout {
         orbView.setAmbientMode(true);
         orbView.setPaused(true);
         int orbSz = UiTheme.dp(context, compactSquare ? 116 : 164);
+        FrameLayout visualHost = new FrameLayout(context);
         LinearLayout.LayoutParams orbLp = new LinearLayout.LayoutParams(orbSz, orbSz);
         orbLp.bottomMargin = UiTheme.dp(context, 12);
-        orbView.setOnClickListener(new OnClickListener() {
+        OnClickListener wakeClick = new OnClickListener() {
             @Override
             public void onClick(View v) {
                 if (callback != null) callback.onTapWake();
             }
-        });
-        orbView.setOnLongClickListener(new OnLongClickListener() {
+        };
+        OnLongClickListener retreatLongClick = new OnLongClickListener() {
             @Override
             public boolean onLongClick(View v) {
                 if (callback != null) callback.onLongPressRetreat();
                 return true;
             }
-        });
-        center.addView(orbView, orbLp);
+        };
+        orbView.setOnClickListener(wakeClick);
+        orbView.setOnLongClickListener(retreatLongClick);
+        visualHost.addView(orbView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        if (AssetPetSkinProvider.isPetFeatureAvailable(context)) {
+            petView = new PetSpriteView(context);
+            petView.setAmbientMode(true);
+            petView.setPaused(true);
+            petView.setVisualState(PetVisualState.SLEEP);
+            petView.setVisibility(View.GONE);
+            petView.setClickable(true);
+            petView.setOnClickListener(wakeClick);
+            petView.setOnLongClickListener(retreatLongClick);
+            visualHost.addView(petView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            petView = null;
+        }
+        center.addView(visualHost, orbLp);
 
         tvState = new TextView(context);
         tvState.setTextColor(UiTheme.ACCENT_CYAN);
@@ -174,12 +203,43 @@ public final class StandByOverlayView extends FrameLayout {
         tvExit.setLayoutParams(exitLp);
     }
 
+    public void setVoiceVisualMode(String visualMode) {
+        boolean wantPet = petView != null && PetConfigStore.VISUAL_MODE_PET.equalsIgnoreCase(visualMode);
+        if (this.usePetVisual == wantPet) {
+            return;
+        }
+        this.usePetVisual = wantPet;
+        orbView.setVisibility(wantPet ? View.GONE : View.VISIBLE);
+        if (petView != null) {
+            petView.setVisibility(wantPet ? View.VISIBLE : View.GONE);
+        }
+        applyPausedStates();
+    }
+
     public void setPaused(boolean paused) {
-        orbView.setPaused(paused);
+        this.paused = paused;
+        applyPausedStates();
+    }
+
+    private void applyPausedStates() {
+        orbView.setPaused(paused || usePetVisual);
+        if (petView != null) {
+            petView.setPaused(paused || !usePetVisual);
+        }
+    }
+
+    public void release() {
+        if (petView != null) {
+            petView.release();
+        }
     }
 
     public void setLiveAudioEnergy(double rmsDbfs, double bassDbfs, boolean isMusic) {
-        orbView.setLiveAudioEnergy(rmsDbfs, bassDbfs, isMusic);
+        if (usePetVisual && petView != null) {
+            petView.setLiveAudioEnergy(rmsDbfs, bassDbfs, isMusic);
+        } else {
+            orbView.setLiveAudioEnergy(rmsDbfs, bassDbfs, isMusic);
+        }
     }
 
     public void update(
@@ -217,6 +277,12 @@ public final class StandByOverlayView extends FrameLayout {
             tvState.setText(stateLabel);
         }
         orbView.updateState(connected, muted, assistantState, musicActive, rmsDbfs);
+        if (petView != null && usePetVisual) {
+            PetVisualState petState = PetStateArbitrator.arbitrateState(new PetStateArbitrator.Input(
+                    false, connected, muted, assistantState, musicActive, true, false,
+                    null, null, System.currentTimeMillis()));
+            petView.setVisualState(petState);
+        }
 
         boolean showBar = (musicActive || musicPaused) && musicTitle != null && !musicTitle.isEmpty();
         if (showBar) {

@@ -1,5 +1,9 @@
 package homes.mymate.gateway.protocol;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
 /**
  * Pure device isolation & utterance/control routing policy shared by {@code GatewayService},
  * {@code MainActivity}, and JVM regression tests (MG-P0-01 & MG-P0-02).
@@ -209,6 +213,261 @@ public final class DeviceRoutingPolicy {
      * {@code manageOnly} setting, or defaulting to {@code false} for new profiles) whenever
      * the card is offline, still loading, or auth-gated ({@code !online || authRequired}).
      */
+    public enum WebNavigationAction {
+        ALLOW_IN_WEBVIEW,
+        OPEN_EXTERNAL_BROWSER,
+        BLOCK
+    }
+
+    public enum WebConsolePreloadDecision {
+        ALLOW_LOAD,
+        REQUIRE_CORE_ID_PROBE,
+        BLOCK_AND_PURGE_ORIGIN,
+        BLOCK_INVALID_URL
+    }
+
+    /**
+     * Pure pre-load identity gate for the embedded WebView console (H-1).
+     *
+     * <p>Prevents a rogue host occupying a colliding LAN IP/port from reading a previously
+     * persisted {@code localStorage['hm.api.token']} during HTML parsing before
+     * {@code onPageFinished}:
+     * <ul>
+     *   <li>Invalid or non-http(s) {@code targetUrl} -> {@link WebConsolePreloadDecision#BLOCK_INVALID_URL}</li>
+     *   <li>Pinned {@code expectedCoreId} with {@code coreIdProbeVerified == null} (not yet probed)
+     *       -> {@link WebConsolePreloadDecision#REQUIRE_CORE_ID_PROBE} (MUST NOT call {@code loadUrl} yet)</li>
+     *   <li>Pinned {@code expectedCoreId} with {@code coreIdProbeVerified == Boolean.FALSE}
+     *       -> {@link WebConsolePreloadDecision#BLOCK_AND_PURGE_ORIGIN} (MUST purge origin WebStorage
+     *       before any navigation, load {@code about:blank}, and refuse {@code loadUrl(targetUrl)})</li>
+     *   <li>Pinned {@code expectedCoreId} with {@code coreIdProbeVerified == Boolean.TRUE}, or
+     *       unpinned ({@code expectedCoreId} empty) -> {@link WebConsolePreloadDecision#ALLOW_LOAD}</li>
+     * </ul>
+     */
+    public static WebConsolePreloadDecision decideWebConsolePreload(
+            String targetUrl,
+            String expectedCoreId,
+            Boolean coreIdProbeVerified) {
+        if (normalizedOrigin(targetUrl).isEmpty()) {
+            return WebConsolePreloadDecision.BLOCK_INVALID_URL;
+        }
+        String expId = expectedCoreId != null ? expectedCoreId.trim() : "";
+        if (expId.isEmpty()) {
+            return WebConsolePreloadDecision.ALLOW_LOAD;
+        }
+        if (coreIdProbeVerified == null) {
+            return WebConsolePreloadDecision.REQUIRE_CORE_ID_PROBE;
+        }
+        return coreIdProbeVerified.booleanValue()
+                ? WebConsolePreloadDecision.ALLOW_LOAD
+                : WebConsolePreloadDecision.BLOCK_AND_PURGE_ORIGIN;
+    }
+
+    /**
+     * Guards asynchronous WebView pre-load verification callbacks against stale generations or
+     * mid-flight active profile/URL/host/port/core_id changes (H-1).
+     */
+    public static boolean shouldApplyConsolePreloadResult(
+            long requestGen,
+            long currentGen,
+            String expectedUrl,
+            String currentUrl,
+            String expectedHost,
+            String currentHost,
+            int expectedWebPort,
+            int currentWebPort,
+            String expectedCoreId,
+            String currentCoreId) {
+        if (requestGen != currentGen || requestGen <= 0L) {
+            return false;
+        }
+        String expUrl = expectedUrl != null ? expectedUrl.trim() : "";
+        String curUrl = currentUrl != null ? currentUrl.trim() : "";
+        String expHost = expectedHost != null ? expectedHost.trim() : "";
+        String curHost = currentHost != null ? currentHost.trim() : "";
+        String expCore = expectedCoreId != null ? expectedCoreId.trim() : "";
+        String curCore = currentCoreId != null ? currentCoreId.trim() : "";
+        return !expUrl.isEmpty()
+                && expUrl.equals(curUrl)
+                && !expHost.isEmpty()
+                && expHost.equalsIgnoreCase(curHost)
+                && expectedWebPort == currentWebPort
+                && expectedWebPort >= 1 && expectedWebPort <= 65535
+                && !expCore.isEmpty()
+                && expCore.equalsIgnoreCase(curCore);
+    }
+
+    /**
+     * Returns all origin string variants that should be passed to Android
+     * {@code WebStorage.getInstance().deleteOrigin(...)} for {@code rawUrl}, including the
+     * RFC 6454 default-port-omitted origin when the URL uses {@code http://...:80} or
+     * {@code https://...:443}. Returns an empty list for invalid or non-http(s) URLs.
+     */
+    public static List<String> webStorageOriginsToDelete(String rawUrl) {
+        String norm = normalizedOrigin(rawUrl);
+        if (norm.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> origins = new ArrayList<String>(2);
+        origins.add(norm);
+        if (norm.startsWith("http://") && norm.endsWith(":80")) {
+            origins.add(norm.substring(0, norm.length() - 3));
+        } else if (norm.startsWith("https://") && norm.endsWith(":443")) {
+            origins.add(norm.substring(0, norm.length() - 4));
+        }
+        return Collections.unmodifiableList(origins);
+    }
+
+    /**
+     * Guards {@code WebView.goBack()} in the Console tab so pressing Back after a blocked
+     * pre-load check (when WebView was redirected to {@code about:blank} and loaded state was
+     * cleared) can NEVER navigate back to a previously loaded or blocked origin (H-1).
+     */
+    public static boolean canNavigateWebConsoleBack(String lastLoadedConsoleUrl, boolean webViewCanGoBack) {
+        return webViewCanGoBack && !normalizedOrigin(lastLoadedConsoleUrl).isEmpty();
+    }
+
+    /**
+     * Normalizes an HTTP(S) URL to {@code scheme://host:port} (lowercased, default port resolved,
+     * IPv6 bracketed consistently) for strict same-origin WebView checks. Returns {@code ""} on invalid
+     * or non-http(s) URLs.
+     */
+    public static String normalizedOrigin(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            return "";
+        }
+        try {
+            java.net.URI u = new java.net.URI(rawUrl.trim());
+            String scheme = u.getScheme() != null ? u.getScheme().toLowerCase(java.util.Locale.US) : "";
+            String host = u.getHost() != null ? u.getHost().toLowerCase(java.util.Locale.US) : "";
+            if ((!"http".equals(scheme) && !"https".equals(scheme)) || host.isEmpty()) {
+                return "";
+            }
+            int port = u.getPort();
+            if (port < 0) {
+                port = "https".equals(scheme) ? 443 : 80;
+            }
+            return scheme + "://" + host + ":" + port;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /**
+     * WebView navigation policy (H-2):
+     * - Same origin as active Core Web Console -> {@link WebNavigationAction#ALLOW_IN_WEBVIEW}
+     * - External {@code http://} or {@code https://} URL -> {@link WebNavigationAction#OPEN_EXTERNAL_BROWSER}
+     * - Any other scheme ({@code file://}, {@code content://}, {@code intent://}, {@code javascript:}, etc.)
+     *   -> {@link WebNavigationAction#BLOCK}
+     */
+    public static WebNavigationAction decideWebConsoleNavigation(String expectedConsoleUrl, String targetUrl) {
+        if (targetUrl == null || targetUrl.trim().isEmpty()) {
+            return WebNavigationAction.BLOCK;
+        }
+        String targetOrigin = normalizedOrigin(targetUrl);
+        if (targetOrigin.isEmpty()) {
+            return WebNavigationAction.BLOCK;
+        }
+        String expectedOrigin = normalizedOrigin(expectedConsoleUrl);
+        if (!expectedOrigin.isEmpty() && expectedOrigin.equals(targetOrigin)) {
+            return WebNavigationAction.ALLOW_IN_WEBVIEW;
+        }
+        return ReleaseUpdater.isHttpUrl(targetUrl)
+                ? WebNavigationAction.OPEN_EXTERNAL_BROWSER
+                : WebNavigationAction.BLOCK;
+    }
+
+    /**
+     * Validates and normalizes a user-entered Core host/IP (M-2):
+     * - Strips optional leading {@code http://} or {@code https://}
+     * - Rejects path/query/userinfo/delimiter/whitespace/control characters ({@code / ? # @ \r \n | , \})
+     * - Handles IPv6 literals with or without surrounding brackets (returns canonical unbracketed IPv6)
+     * - Rejects single-colon {@code host:port} injection
+     * Returns {@code ""} if invalid.
+     */
+    public static String normalizeAndValidateHost(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String s = raw.trim();
+        if (s.isEmpty()) {
+            return "";
+        }
+        String lower = s.toLowerCase(java.util.Locale.US);
+        if (lower.startsWith("http://")) {
+            s = s.substring(7).trim();
+        } else if (lower.startsWith("https://")) {
+            s = s.substring(8).trim();
+        }
+        if (s.isEmpty() || s.length() > 255) {
+            return "";
+        }
+        if (s.startsWith("[") && s.endsWith("]")) {
+            s = s.substring(1, s.length() - 1).trim();
+            if (s.isEmpty() || !isValidIpv6Literal(s)) {
+                return "";
+            }
+            return s;
+        }
+        int colonCount = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x20 || c == 0x7F || Character.isWhitespace(c)
+                    || c == '/' || c == '?' || c == '#' || c == '@'
+                    || c == '|' || c == ',' || c == '\\' || c == ';'
+                    || c == '[' || c == ']' || c == '"' || c == '\'' || c == '<' || c == '>') {
+                return "";
+            }
+            if (c == ':') {
+                colonCount++;
+            }
+        }
+        if (colonCount > 0) {
+            return isValidIpv6Literal(s) ? s : "";
+        }
+        if (s.startsWith(".") || s.contains("..")) {
+            return "";
+        }
+        return s;
+    }
+
+    private static boolean isValidIpv6Literal(String s) {
+        if (s == null || s.length() < 2 || s.length() > 45) {
+            return false;
+        }
+        int colons = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F')
+                    || c == ':' || c == '.';
+            if (!ok) {
+                return false;
+            }
+            if (c == ':') {
+                colons++;
+            }
+        }
+        return colons >= 2;
+    }
+
+    /** Formats a validated host for inclusion in a URL authority (wrapping bare IPv6 in brackets). */
+    public static String formatHostForUrl(String host) {
+        if (host == null) {
+            return "";
+        }
+        String h = host.trim();
+        if (h.contains(":") && !(h.startsWith("[") && h.endsWith("]"))) {
+            return "[" + h + "]";
+        }
+        return h;
+    }
+
+    /** Validates a TCP port is within {@code 1..65535}, returning {@code fallback} otherwise. */
+    public static int validatePort(int port, int fallback) {
+        return (port >= 1 && port <= 65535) ? port : fallback;
+    }
+
     public static Boolean resolveManageOnlyForRoomSwitch(
             boolean online,
             boolean authRequired,

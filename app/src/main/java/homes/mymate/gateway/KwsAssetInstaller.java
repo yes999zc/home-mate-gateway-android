@@ -2,8 +2,10 @@ package homes.mymate.gateway;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.res.AssetFileDescriptor;
 import android.content.res.AssetManager;
+import android.os.Build;
 import android.system.Os;
 import android.util.Log;
 
@@ -32,6 +34,8 @@ public final class KwsAssetInstaller {
     private static final String TAG = "HomeMateKwsInstall";
     private static final String PREFS_NAME = "home_mate_kws_assets";
     private static final String KEY_BUNDLED_KW_HASH = "kws_bundled_hash";
+    private static final String KEY_MODEL_APK_STAMP = "kws_model_apk_stamp";
+    private static final String KEY_MODEL_LEN_PREFIX = "kws_model_len_";
 
     private static final String[] MODEL_FILES = new String[]{
             "tokens.txt",
@@ -76,16 +80,36 @@ public final class KwsAssetInstaller {
             libDir.mkdirs();
         }
 
+        SharedPreferences prefs = context.getApplicationContext()
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String currentApkStamp = computeApkInstallStamp(context);
+        String savedApkStamp = prefs.getString(KEY_MODEL_APK_STAMP, "");
+        boolean apkUpgraded = !currentApkStamp.isEmpty() && !currentApkStamp.equals(savedApkStamp);
+
         AssetManager am = context.getAssets();
+        boolean allModelsValid = true;
+        SharedPreferences.Editor modelEd = prefs.edit();
         for (String modelName : MODEL_FILES) {
             String assetPath = "kws/model/" + modelName;
             File target = new File(modelDir, modelName);
             long expectedLen = getAssetLength(am, assetPath);
-            if (target.exists() && target.length() > 0 && (expectedLen < 0 || target.length() == expectedLen)) {
+            long savedLen = prefs.getLong(KEY_MODEL_LEN_PREFIX + modelName, -1L);
+            boolean lengthMatches = target.exists() && target.length() > 0
+                    && (expectedLen > 0 ? target.length() == expectedLen : (savedLen > 0 && target.length() == savedLen));
+            if (!apkUpgraded && lengthMatches) {
                 continue;
             }
-            copyAssetAtomically(am, assetPath, target, expectedLen);
+            long copied = copyAssetAtomically(am, assetPath, target, expectedLen);
+            if (copied > 0L) {
+                modelEd.putLong(KEY_MODEL_LEN_PREFIX + modelName, copied);
+            } else {
+                allModelsValid = false;
+            }
         }
+        if (allModelsValid && !currentApkStamp.isEmpty()) {
+            modelEd.putString(KEY_MODEL_APK_STAMP, currentApkStamp);
+        }
+        modelEd.apply();
 
         syncDefaultKeywordsFile(context, new File(kwsDir, "kw.txt"), engine);
 
@@ -177,6 +201,19 @@ public final class KwsAssetInstaller {
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private static String computeApkInstallStamp(Context context) {
+        try {
+            PackageInfo pi = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            long vc = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                    ? pi.getLongVersionCode()
+                    : (long) pi.versionCode;
+            return vc + ":" + pi.lastUpdateTime;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     private static long getAssetLength(AssetManager am, String assetPath) {
         try (AssetFileDescriptor afd = am.openFd(assetPath)) {
             return afd.getLength();
@@ -185,7 +222,7 @@ public final class KwsAssetInstaller {
         }
     }
 
-    private static void copyAssetAtomically(AssetManager am, String assetPath, File dest, long expectedLen) {
+    private static long copyAssetAtomically(AssetManager am, String assetPath, File dest, long expectedLen) {
         File tmp = new File(dest.getParentFile(), dest.getName() + ".tmp");
         long copied = 0L;
         try (InputStream is = am.open(assetPath);
@@ -204,12 +241,12 @@ public final class KwsAssetInstaller {
         } catch (IOException e) {
             Log.w(TAG, "copyAssetAtomically failed for " + assetPath + ": " + e.getMessage());
             tmp.delete();
-            return;
+            return -1L;
         }
         if (copied <= 0 || (expectedLen > 0 && copied != expectedLen)) {
             Log.w(TAG, "Asset length mismatch for " + assetPath + ": copied=" + copied + " expected=" + expectedLen);
             tmp.delete();
-            return;
+            return -1L;
         }
         if (dest.exists()) {
             dest.delete();
@@ -217,6 +254,8 @@ public final class KwsAssetInstaller {
         if (!tmp.renameTo(dest)) {
             Log.w(TAG, "renameTo failed for " + dest.getName());
             tmp.delete();
+            return -1L;
         }
+        return copied;
     }
 }

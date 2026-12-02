@@ -41,7 +41,7 @@ public final class NorthboundSession {
 
     public static final int PROTOCOL_V2 = 2;
     public static final int MIN_PROTOCOL = 0;
-    public static final String GATEWAY_VERSION = "2.3.16";
+    public static final String GATEWAY_VERSION = "2.5.0";
     public static final String GATEWAY_NAME = "home-mate-gateway-android " + GATEWAY_VERSION;
     public static final String PROFILE_VERSION = "android-v2";
     public static final String AUDIO_PROFILE = "android_farfield_v1";
@@ -2639,10 +2639,22 @@ public final class NorthboundSession {
         sendFrame(frame);
     }
 
+    /** Redacts {@code "auth_token"} values from JSON frames before writing diagnostic logs (M-1). */
+    public static String redactSensitiveFrameJson(String rawJson) {
+        if (rawJson == null || rawJson.isEmpty()) {
+            return "";
+        }
+        if (!rawJson.contains("\"auth_token\"")) {
+            return rawJson;
+        }
+        return rawJson.replaceAll("\"auth_token\"\\s*:\\s*\"(?:\\\\.|[^\"\\\\])*\"", "\"auth_token\":\"[REDACTED]\"");
+    }
+
     private void sendFrame(Map<String, Object> frame) throws IOException {
         String json = MiniJson.stringify(frame);
         String type = MiniJson.getString(frame, "type", "unknown");
-        listener.onProtocolFrameLog("OUT", type, json);
+        String logJson = frame.containsKey("auth_token") ? redactSensitiveFrameJson(json) : json;
+        listener.onProtocolFrameLog("OUT", type, logJson);
         transport.sendJsonLine(json);
     }
 
@@ -2697,16 +2709,17 @@ public final class NorthboundSession {
                         && wavBytes[offset + 1] == 'a'
                         && wavBytes[offset + 2] == 't'
                         && wavBytes[offset + 3] == 'a';
-                int chunkSize = ByteBuffer.wrap(wavBytes, offset + 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+                long chunkSize = ByteBuffer.wrap(wavBytes, offset + 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt() & 0xFFFFFFFFL;
                 offset += 8;
                 if (isData) {
-                    int end = Math.min(wavBytes.length, offset + Math.max(0, chunkSize));
-                    return Arrays.copyOfRange(wavBytes, offset, end);
+                    long endLong = Math.min((long) wavBytes.length, (long) offset + chunkSize);
+                    return Arrays.copyOfRange(wavBytes, offset, (int) endLong);
                 }
-                if (chunkSize < 0 || offset + chunkSize > wavBytes.length) {
+                long nextOffset = (long) offset + chunkSize;
+                if (nextOffset > (long) wavBytes.length) {
                     break;
                 }
-                offset += chunkSize;
+                offset = (int) nextOffset;
             }
             return Arrays.copyOfRange(wavBytes, 44, wavBytes.length);
         }

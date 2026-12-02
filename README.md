@@ -9,6 +9,7 @@
     <a href="https://mymate.homes">Official Website (mymate.homes)</a>
   </p>
   <p>
+    <img src="https://img.shields.io/badge/Release-v2.5.0_(Xiao_Rui_Pet)-E5A952?style=flat-square" alt="Release v2.5.0" />
     <img src="https://img.shields.io/badge/Android-5.0_(API_21)_~_16-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 5-16" />
     <img src="https://img.shields.io/badge/Protocol-Northbound_v2-2563EB?style=flat-square" alt="Northbound v2" />
     <img src="https://img.shields.io/badge/KWS-Offline_Sherpa--ONNX_JNI-1f6b45?style=flat-square" alt="Offline KWS" />
@@ -18,15 +19,29 @@
 
 ---
 
+## Meet Xiao Rui (小瑞) — 48×48 Pixel Desktop Pet (`v2.5.0`)
+
+<p align="center">
+  <img src="docs/assets/xiaorui-showcase.png" alt="Xiao Rui (小瑞) 48x48 Pixel Desktop Pet — 8 States (Idle, Listening, Thinking, Speaking, Music, Sleep, Drag, Peek)" width="88%" />
+</p>
+
+Starting in **`v2.5.0`**, Home Mate Android introduces **Xiao Rui (小瑞)** — a crisp 48×48 pixel-art companion built on **Pet Pack Spec v1** (`full-arm64` & `universal` APKs):
+- **3 Seamless Surfaces**: Switch between the 3D nebula orb and Pixel Xiao Rui on the **Voice Stage**, enjoy cozy OLED bedside **StandBy Sleep**, or enable the system **Floating Desktop Pet Overlay** that peeks gently from the screen edge.
+- **8 Expressive States + Single-Focal-Point Glow**: `IDLE`, `LISTENING`, `THINKING`, `SPEAKING` (real-time warm amber voice-reactive chest core), `MUSIC` (headphones + bass beat), `SLEEP`, `DRAG`, and `PEEK` (auto-mirrored on left/right screen edges).
+- **Intuitive Gestures & Quick Capsule**: Single tap to wake (Half-Duplex or Direct Full-Duplex), double tap to toggle Full-Duplex S2S, long press for quick actions, drag to the bottom `×` target to dismiss, and auto-dock back to edge-peek after 3 s idle.
+
+---
+
 ## Ecosystem Position & Prerequisites
 
-This repository is the **Universal Adaptive Android Client & Voice Gateway** in the unified 3-repository **Home Mate** ecosystem:
+This repository is the **Universal Adaptive Android Client & Voice Gateway** in the unified 4-repository **Home Mate** ecosystem:
 
-| Repository | Role | Relationship |
-| :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | Sovereign Core Brain (`hm-core` + Vue 3 Console + Master Brain orchestration) | **Required prerequisite**: run at least one `hm-core` (Full Docker on NAS/server, or on-speaker) |
-| **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | Unified Linux hardware gateway (Echo Dot 2 + Xiaomi LX06 256 MB / 128 MB) | Peer hardware speakers managed together in the Android Whole-House tab |
-| **`yes999zc/home-mate-gateway-android`** *(this repo)* | Universal adaptive zero-dependency Android APK | Connects over private LAN or Tailscale as both a far-field voice endpoint and a multi-room controller |
+| Repository | Latest | Role | Relationship |
+| :--- | :--- | :--- | :--- |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.5.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.1) | Sovereign Core Brain (`hm-core` + Vue 3 Console + Master Brain orchestration) | **Required prerequisite**: run at least one `hm-core` (Full Docker on NAS/server, or on-speaker) |
+| **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.2.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.1) | Unified Linux hardware gateway (Echo Dot 2 + Xiaomi LX06 256 MB / 128 MB) | Peer hardware speakers managed together in the Android Whole-House tab |
+| **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | Clean ESP-IDF 6.1 multi-board ESP32-S3 gateway (CHD 3.5" / CubeBox 1.54" / Headless) | Peer ESP32-S3 desktop terminals with WakeNet9, Full-Duplex S2S & `DisplayImage` |
+| **`yes999zc/home-mate-gateway-android`** *(this repo)* | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | Universal adaptive zero-dependency Android APK with **Xiao Rui Pixel Desktop Pet** | Connects over private LAN or Tailscale as both a far-field voice endpoint and a multi-room controller |
 
 ### Prerequisites on `hm-core`
 1. **A running `hm-core` instance**:
@@ -73,9 +88,11 @@ All three variants share the exact same UI, protocol logic, and signing certific
 
 | Variant | Size | Bundled Native Engine | Best For |
 | :--- | :--- | :--- | :--- |
-| **`full-arm64`** | **~13 MB** | `arm64-v8a` `libsherpa-onnx-jni.so` + WenetSpeech Zipformer int8 KWS model | **Modern 64-bit Android phones & tablets (Recommended)** — full hands-free offline wake word, smallest full package |
-| **`universal`** (`hm.apk`) | **~21 MB** | Both **`arm64-v8a` + `armeabi-v7a`** JNI libraries + offline KWS model | **32-bit 86 wall panels, older Android displays/tablets, Phicomm R1, or when unsure of CPU architecture** |
-| **`slim`** | **~225 KB** | Pure Java/DEX only (no offline KWS library or model) | **Ultra-lightweight remote controller** — whole-house switching, text chat, tap-to-talk & settings on storage-constrained devices |
+| **[`full-arm64` (`v2.5.0`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/HomeMate-Gateway-v2.5.0-full-arm64.apk)** | **~13 MB** | `arm64-v8a` `libsherpa-onnx-jni.so` + offline KWS model + **Xiao Rui Pixel Pet** | **Modern 64-bit Android phones & tablets (Recommended)** — full hands-free offline wake word & Xiao Rui Pet, smallest full package |
+| **[`universal` (`hm.apk`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/HomeMate-Gateway-v2.5.0-universal.apk)** | **~21 MB** | Both **`arm64-v8a` + `armeabi-v7a`** JNI libraries + offline KWS model + **Xiao Rui Pixel Pet** | **32-bit 86 wall panels, older Android displays/tablets, Phicomm R1, or when unsure of CPU architecture** |
+| **[`slim` (`v2.5.0`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/HomeMate-Gateway-v2.5.0-slim.apk)** | **~260 KB** | Pure Java/DEX only (no offline KWS library, model, or pet sprite pack) | **Ultra-lightweight remote controller** — whole-house switching, text chat, tap-to-talk & settings on storage-constrained devices |
+
+Checksums: [`SHA256SUMS.txt` (`v2.5.0`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/SHA256SUMS.txt).
 
 ---
 

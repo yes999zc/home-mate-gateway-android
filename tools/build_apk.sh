@@ -332,9 +332,15 @@ if [[ -d "$KWS_BUNDLE_DIR/model" && -f "$SHERPA_AAR_DIR/jni/arm64-v8a/libsherpa-
     cp "$KWS_BUNDLE_DIR/model/$mf" "$STAGE_DIR/assets/kws/model/$mf"
   done
 
+  if [[ -d "$ROOT_DIR/app/src/pet/assets/pet" ]]; then
+    cp -R "$ROOT_DIR/app/src/pet/assets/pet" "$STAGE_DIR/assets/"
+  fi
+
   cp "$SHERPA_AAR_DIR/jni/arm64-v8a/libsherpa-onnx-jni.so" "$STAGE_DIR/lib/arm64-v8a/libsherpa-onnx-jni.so"
 
-  (cd "$STAGE_DIR" && zip -q -r "$BUILD_DIR/intermediates/unsigned-full.apk" assets lib)
+  # Store KWS model assets uncompressed (-0) so AssetManager.openFd().getLength() verifies exact byte sizes (L-5)
+  (cd "$STAGE_DIR" && zip -q -0 -r "$BUILD_DIR/intermediates/unsigned-full.apk" assets/kws/model)
+  (cd "$STAGE_DIR" && zip -q -r "$BUILD_DIR/intermediates/unsigned-full.apk" lib $( [[ -d assets/pet ]] && echo assets/pet ))
   "$ZIPALIGN" "${ZIPALIGN_FLAGS[@]}" "$BUILD_DIR/intermediates/unsigned-full.apk" "$BUILD_DIR/intermediates/aligned-full.apk"
 
   echo "[6/6] Signing arm64-v8a & universal JNI offline KWS APKs..."
@@ -354,7 +360,8 @@ if [[ -d "$KWS_BUNDLE_DIR/model" && -f "$SHERPA_AAR_DIR/jni/arm64-v8a/libsherpa-
     mkdir -p "$STAGE_DIR/lib/armeabi-v7a"
     cp "$SHERPA_AAR_DIR/jni/armeabi-v7a/libsherpa-onnx-jni.so" "$STAGE_DIR/lib/armeabi-v7a/libsherpa-onnx-jni.so"
     cp "$UNSIGNED_APK" "$BUILD_DIR/intermediates/unsigned-univ.apk"
-    (cd "$STAGE_DIR" && zip -q -r "$BUILD_DIR/intermediates/unsigned-univ.apk" assets lib)
+    (cd "$STAGE_DIR" && zip -q -0 -r "$BUILD_DIR/intermediates/unsigned-univ.apk" assets/kws/model)
+    (cd "$STAGE_DIR" && zip -q -r "$BUILD_DIR/intermediates/unsigned-univ.apk" lib $( [[ -d assets/pet ]] && echo assets/pet ))
     "$ZIPALIGN" "${ZIPALIGN_FLAGS[@]}" "$BUILD_DIR/intermediates/unsigned-univ.apk" "$BUILD_DIR/intermediates/aligned-univ.apk"
     "$APKSIGNER" sign \
       --ks "$KEYSTORE" \
@@ -376,11 +383,37 @@ if [[ -d "$KWS_BUNDLE_DIR/model" && -f "$SHERPA_AAR_DIR/jni/arm64-v8a/libsherpa-
   "version_code": ${VERSION_CODE},
   "version_name": "${VERSION_NAME}",
   "apk_url": "hm.apk",
-  "notes": "v${VERSION_NAME}: Zero-drift fractional-phase AEC reference resampler (fixing mid-music KWS AEC phase drift across partial writes at 22.05/24/44.1/48kHz), default 退下 KWS retreat word, and northboundKwsSynced reload-race fix with exact loaded_hash kws_report."
+  "notes": "v${VERSION_NAME}: Xiao Rui pixel mascot & floating overlay (Pet Pack Spec v1), fail-closed core_id Bearer pinning, WebView & bounded network hardening, HTTPS release checks, and Android 12-15 overlay/FGS compliance."
 }
 EOF
 else
   echo "[5/6] Local KWS model or Sherpa-ONNX Android AAR not found; skipped JNI offline bundle."
+fi
+
+# Auto-generate SHA256SUMS.txt for all built artifacts of this version (L-4)
+SHA256_CMD=""
+if command -v shasum >/dev/null 2>&1; then
+  SHA256_CMD="shasum -a 256"
+elif command -v sha256sum >/dev/null 2>&1; then
+  SHA256_CMD="sha256sum"
+fi
+if [[ -n "$SHA256_CMD" ]]; then
+  (
+    cd "$APK_OUT_DIR"
+    SUM_TARGETS=()
+    for f in "hm.apk" \
+             "HomeMate-Gateway-v${VERSION_NAME}-full-arm64.apk" \
+             "HomeMate-Gateway-v${VERSION_NAME}-slim.apk" \
+             "HomeMate-Gateway-v${VERSION_NAME}-universal.apk"; do
+      if [[ -f "$f" ]]; then
+        SUM_TARGETS+=("$f")
+      fi
+    done
+    if [[ "${#SUM_TARGETS[@]}" -gt 0 ]]; then
+      $SHA256_CMD "${SUM_TARGETS[@]}" > SHA256SUMS.txt
+      echo "  -> Generated $APK_OUT_DIR/SHA256SUMS.txt (${#SUM_TARGETS[@]} APKs)"
+    fi
+  )
 fi
 
 echo "SUCCESS: v${VERSION_NAME} (code ${VERSION_CODE}) APK build complete."

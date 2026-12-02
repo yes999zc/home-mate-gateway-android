@@ -10,6 +10,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
+import homes.mymate.gateway.pet.PetConfigStore;
+import homes.mymate.gateway.protocol.CoreApiClient;
 import homes.mymate.gateway.protocol.CoreDiscovery;
 import homes.mymate.gateway.protocol.DeviceRoutingPolicy;
 
@@ -65,16 +67,17 @@ public final class GatewayConfig {
                 List<String> alternateHosts,
                 boolean manageOnly) {
             this.name = name != null ? name.trim() : "";
-            this.host = host != null ? host.trim() : "";
-            this.gatewayPort = gatewayPort > 0 ? gatewayPort : 8932;
-            this.webPort = webPort > 0 ? webPort : 8930;
-            this.bearerToken = bearerToken != null ? bearerToken.trim() : "";
+            String validatedHost = DeviceRoutingPolicy.normalizeAndValidateHost(host);
+            this.host = !validatedHost.isEmpty() ? validatedHost : (host != null ? host.trim() : "");
+            this.gatewayPort = DeviceRoutingPolicy.validatePort(gatewayPort, 8932);
+            this.webPort = DeviceRoutingPolicy.validatePort(webPort, 8930);
+            this.bearerToken = CoreApiClient.sanitizeBearerToken(bearerToken);
             this.coreId = coreId != null ? coreId.trim() : "";
             List<String> alts = new ArrayList<String>();
             if (alternateHosts != null) {
                 for (String alt : alternateHosts) {
                     if (alt != null) {
-                        String clean = alt.trim();
+                        String clean = DeviceRoutingPolicy.normalizeAndValidateHost(alt);
                         if (!clean.isEmpty() && !clean.equalsIgnoreCase(this.host) && !alts.contains(clean)) {
                             alts.add(clean);
                         }
@@ -110,16 +113,34 @@ public final class GatewayConfig {
             return out;
         }
 
+        private static String sanitizeProfileToken(String s, boolean replaceWithSpace, boolean stripComma) {
+            if (s == null || s.isEmpty()) {
+                return "";
+            }
+            String rep = replaceWithSpace ? " " : "";
+            String out = s.replace("|", rep).replace("\r", rep).replace("\n", rep);
+            if (stripComma) {
+                out = out.replace(",", rep);
+            }
+            return out.trim();
+        }
+
         public String serialize() {
             StringBuilder altCsv = new StringBuilder();
             for (int i = 0; i < alternateHosts.size(); i++) {
-                if (i > 0) altCsv.append(',');
-                altCsv.append(alternateHosts.get(i).replace("|", "").replace("\n", ""));
+                String cleanAlt = sanitizeProfileToken(alternateHosts.get(i), false, true);
+                if (cleanAlt.isEmpty()) {
+                    continue;
+                }
+                if (altCsv.length() > 0) altCsv.append(',');
+                altCsv.append(cleanAlt);
             }
-            return name.replace("|", " ").replace("\n", " ") + "|"
-                    + host + "|" + gatewayPort + "|" + webPort + "|"
-                    + bearerToken.replace("|", "").replace("\n", "") + "|"
-                    + coreId.replace("|", "").replace("\n", "") + "|"
+            return sanitizeProfileToken(name, true, false) + "|"
+                    + sanitizeProfileToken(host, false, true) + "|"
+                    + DeviceRoutingPolicy.validatePort(gatewayPort, 8932) + "|"
+                    + DeviceRoutingPolicy.validatePort(webPort, 8930) + "|"
+                    + sanitizeProfileToken(CoreApiClient.sanitizeBearerToken(bearerToken), false, false) + "|"
+                    + sanitizeProfileToken(coreId, false, true) + "|"
                     + altCsv.toString() + "|"
                     + (manageOnly ? "1" : "0");
         }
@@ -190,9 +211,41 @@ public final class GatewayConfig {
     private static final String KEY_UPDATE_SERVER_URL = "update_server_url";
 
     private final SharedPreferences prefs;
+    private final PetConfigStore petConfigStore;
 
     public GatewayConfig(Context context) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        this.petConfigStore = new PetConfigStore(new PetConfigStore.KeyValueBackend() {
+            @Override
+            public String getString(String key, String defValue) {
+                return prefs.getString(key, defValue);
+            }
+
+            @Override
+            public void putString(String key, String value) {
+                prefs.edit().putString(key, value).apply();
+            }
+
+            @Override
+            public boolean getBoolean(String key, boolean defValue) {
+                return prefs.getBoolean(key, defValue);
+            }
+
+            @Override
+            public void putBoolean(String key, boolean value) {
+                prefs.edit().putBoolean(key, value).apply();
+            }
+
+            @Override
+            public float getFloat(String key, float defValue) {
+                return prefs.getFloat(key, defValue);
+            }
+
+            @Override
+            public void putFloat(String key, float value) {
+                prefs.edit().putFloat(key, value).apply();
+            }
+        });
         ensureDefaultsInitialized();
     }
 
@@ -267,6 +320,14 @@ public final class GatewayConfig {
         }
     }
 
+    public static String normalizeAndValidateHost(String raw) {
+        return DeviceRoutingPolicy.normalizeAndValidateHost(raw);
+    }
+
+    public static int validatePort(int port, int fallback) {
+        return DeviceRoutingPolicy.validatePort(port, fallback);
+    }
+
     public boolean hasConfiguredCore() {
         return !getCoreHost().isEmpty();
     }
@@ -277,11 +338,11 @@ public final class GatewayConfig {
     }
 
     public int getCorePort() {
-        return prefs.getInt(KEY_CORE_PORT, 8932);
+        return DeviceRoutingPolicy.validatePort(prefs.getInt(KEY_CORE_PORT, 8932), 8932);
     }
 
     public int getWebPort() {
-        return prefs.getInt(KEY_WEB_PORT, 8930);
+        return DeviceRoutingPolicy.validatePort(prefs.getInt(KEY_WEB_PORT, 8930), 8930);
     }
 
     public String getBearerToken() {
@@ -298,7 +359,7 @@ public final class GatewayConfig {
     }
 
     public void setBearerToken(String token) {
-        String clean = token != null ? token.trim() : "";
+        String clean = CoreApiClient.sanitizeBearerToken(token);
         prefs.edit().putString(KEY_BEARER_TOKEN, clean).apply();
         String activeHost = getCoreHost();
         if (activeHost.isEmpty()) {
@@ -451,22 +512,24 @@ public final class GatewayConfig {
             String coreId,
             List<String> alternateHosts,
             Boolean manageOnly) {
-        String cleanHost = host != null ? host.trim() : "";
+        String cleanHost = DeviceRoutingPolicy.normalizeAndValidateHost(host);
         if (cleanHost.isEmpty()) {
             return;
         }
+        int validGwPort = DeviceRoutingPolicy.validatePort(gwPort, 8932);
+        int validWebPort = DeviceRoutingPolicy.validatePort(webPort, 8930);
         String cleanCoreId = coreId != null ? coreId.trim() : "";
         List<ServerProfile> list = getServerProfiles();
         List<ServerProfile> updated = new ArrayList<ServerProfile>();
         boolean replaced = false;
-        String resolvedToken = bearerToken != null ? bearerToken.trim() : "";
+        String resolvedToken = bearerToken != null ? CoreApiClient.sanitizeBearerToken(bearerToken) : "";
         boolean resolvedManageOnly = manageOnly != null && manageOnly.booleanValue();
         for (ServerProfile p : list) {
             // Security (P0-1): NEVER match an existing profile solely by unauthenticated core_id,
             // which would inherit its saved bearerToken onto an untrusted host.
             boolean sameHost = p.matchesHost(cleanHost);
             if (!replaced && sameHost) {
-                String tok = bearerToken != null ? bearerToken.trim() : p.bearerToken;
+                String tok = bearerToken != null ? CoreApiClient.sanitizeBearerToken(bearerToken) : p.bearerToken;
                 resolvedToken = tok;
                 resolvedManageOnly = manageOnly != null ? manageOnly.booleanValue() : p.manageOnly;
                 String finalCid = (!cleanCoreId.isEmpty() && p.coreId.isEmpty() && p.bearerToken.isEmpty())
@@ -475,7 +538,7 @@ public final class GatewayConfig {
                 List<String> mergedAlts = mergeAltHosts(cleanHost, p.host, p.alternateHosts, alternateHosts);
                 updated.add(new ServerProfile(
                         name != null && !name.trim().isEmpty() ? name.trim() : p.name,
-                        cleanHost, gwPort, webPort, tok, finalCid, mergedAlts, resolvedManageOnly));
+                        cleanHost, validGwPort, validWebPort, tok, finalCid, mergedAlts, resolvedManageOnly));
                 replaced = true;
             } else if (!sameHost) {
                 updated.add(p);
@@ -484,13 +547,13 @@ public final class GatewayConfig {
         if (!replaced) {
             updated.add(new ServerProfile(
                     name != null && !name.trim().isEmpty() ? name.trim() : cleanHost,
-                    cleanHost, gwPort, webPort, resolvedToken, cleanCoreId, alternateHosts, resolvedManageOnly));
+                    cleanHost, validGwPort, validWebPort, resolvedToken, cleanCoreId, alternateHosts, resolvedManageOnly));
         }
         saveServerProfiles(updated);
         prefs.edit()
                 .putString(KEY_CORE_HOST, cleanHost)
-                .putInt(KEY_CORE_PORT, gwPort > 0 ? gwPort : 8932)
-                .putInt(KEY_WEB_PORT, webPort > 0 ? webPort : 8930)
+                .putInt(KEY_CORE_PORT, validGwPort)
+                .putInt(KEY_WEB_PORT, validWebPort)
                 .putString(KEY_BEARER_TOKEN, resolvedToken)
                 .putBoolean(KEY_MANAGE_ONLY, resolvedManageOnly)
                 .apply();
@@ -517,11 +580,13 @@ public final class GatewayConfig {
             int webPort,
             String bearerToken,
             Boolean manageOnly) {
-        String cleanNewHost = newHost != null ? newHost.trim() : "";
+        String cleanNewHost = DeviceRoutingPolicy.normalizeAndValidateHost(newHost);
         if (cleanNewHost.isEmpty()) {
             return;
         }
-        String cleanTok = bearerToken != null ? bearerToken.trim() : "";
+        int validGwPort = DeviceRoutingPolicy.validatePort(gwPort, 8932);
+        int validWebPort = DeviceRoutingPolicy.validatePort(webPort, 8930);
+        String cleanTok = CoreApiClient.sanitizeBearerToken(bearerToken);
         List<ServerProfile> list = getServerProfiles();
         List<ServerProfile> updated = new ArrayList<ServerProfile>();
         String activeHost = getCoreHost();
@@ -539,7 +604,7 @@ public final class GatewayConfig {
                 List<String> nextAltHosts = hostChanged ? null : p.alternateHosts;
                 updated.add(new ServerProfile(
                         newName != null && !newName.trim().isEmpty() ? newName.trim() : cleanNewHost,
-                        cleanNewHost, gwPort, webPort, cleanTok, nextCoreId, nextAltHosts, resolvedManageOnly));
+                        cleanNewHost, validGwPort, validWebPort, cleanTok, nextCoreId, nextAltHosts, resolvedManageOnly));
                 found = true;
             } else if (!p.host.equalsIgnoreCase(cleanNewHost)) {
                 updated.add(p);
@@ -548,15 +613,15 @@ public final class GatewayConfig {
         if (!found) {
             updated.add(new ServerProfile(
                     newName != null && !newName.trim().isEmpty() ? newName.trim() : cleanNewHost,
-                    cleanNewHost, gwPort, webPort, cleanTok, "", null, resolvedManageOnly));
+                    cleanNewHost, validGwPort, validWebPort, cleanTok, "", null, resolvedManageOnly));
             wasActive = true;
         }
         saveServerProfiles(updated);
         if (wasActive || !hasConfiguredCore()) {
             prefs.edit()
                     .putString(KEY_CORE_HOST, cleanNewHost)
-                    .putInt(KEY_CORE_PORT, gwPort > 0 ? gwPort : 8932)
-                    .putInt(KEY_WEB_PORT, webPort > 0 ? webPort : 8930)
+                    .putInt(KEY_CORE_PORT, validGwPort)
+                    .putInt(KEY_WEB_PORT, validWebPort)
                     .putString(KEY_BEARER_TOKEN, cleanTok)
                     .putBoolean(KEY_MANAGE_ONLY, resolvedManageOnly)
                     .apply();
@@ -664,17 +729,21 @@ public final class GatewayConfig {
         return "";
     }
 
-    public String getActiveCoreId() {
-        String activeHost = getCoreHost();
-        if (activeHost == null || activeHost.trim().isEmpty()) {
+    public String getCoreIdForHost(String host) {
+        if (host == null || host.trim().isEmpty()) {
             return "";
         }
+        String h = host.trim();
         for (ServerProfile p : getServerProfiles()) {
-            if (p.matchesHost(activeHost) && p.coreId != null && !p.coreId.isEmpty()) {
+            if (p.matchesHost(h) && p.coreId != null && !p.coreId.isEmpty()) {
                 return p.coreId;
             }
         }
         return "";
+    }
+
+    public String getActiveCoreId() {
+        return getCoreIdForHost(getCoreHost());
     }
 
     public boolean activeProfileMatchesHost(String host) {
@@ -703,7 +772,7 @@ public final class GatewayConfig {
             return;
         }
         String h = host.trim();
-        String clean = token != null ? token.trim() : "";
+        String clean = CoreApiClient.sanitizeBearerToken(token);
         String cleanCid = verifiedCoreId != null ? verifiedCoreId.trim() : "";
         List<ServerProfile> list = getServerProfiles();
         List<ServerProfile> updated = new ArrayList<ServerProfile>();
@@ -886,6 +955,54 @@ public final class GatewayConfig {
         prefs.edit().putBoolean(KEY_KIOSK_HOME, enabled).apply();
     }
 
+    public String getVoiceVisualMode() {
+        return petConfigStore.getVoiceVisualMode();
+    }
+
+    public void setVoiceVisualMode(String mode) {
+        petConfigStore.setVoiceVisualMode(mode);
+    }
+
+    public boolean isFloatingPetEnabled() {
+        return petConfigStore.isFloatingPetEnabled();
+    }
+
+    public void setFloatingPetEnabled(boolean enabled) {
+        petConfigStore.setFloatingPetEnabled(enabled);
+    }
+
+    public String getFloatingPetTapAction() {
+        return petConfigStore.getFloatingPetTapAction();
+    }
+
+    public void setFloatingPetTapAction(String tapAction) {
+        petConfigStore.setFloatingPetTapAction(tapAction);
+    }
+
+    public boolean isFloatingPetBubbleEnabled() {
+        return petConfigStore.isFloatingPetBubbleEnabled();
+    }
+
+    public void setFloatingPetBubbleEnabled(boolean enabled) {
+        petConfigStore.setFloatingPetBubbleEnabled(enabled);
+    }
+
+    public String getFloatingPetEdgeSide() {
+        return petConfigStore.getFloatingPetEdgeSide();
+    }
+
+    public void setFloatingPetEdgeSide(String side) {
+        petConfigStore.setFloatingPetEdgeSide(side);
+    }
+
+    public float getFloatingPetEdgeYFraction() {
+        return petConfigStore.getFloatingPetEdgeYFraction();
+    }
+
+    public void setFloatingPetEdgeYFraction(float fraction) {
+        petConfigStore.setFloatingPetEdgeYFraction(fraction);
+    }
+
     public String getUpdateServerUrl() {
         String custom = prefs.getString(KEY_UPDATE_SERVER_URL, "");
         if (custom != null && !custom.trim().isEmpty()) {
@@ -903,7 +1020,7 @@ public final class GatewayConfig {
         if (host.isEmpty()) {
             return "";
         }
-        return "http://" + host + ":" + getWebPort() + "/";
+        return "http://" + DeviceRoutingPolicy.formatHostForUrl(host) + ":" + getWebPort() + "/";
     }
 
     public void saveAcoustics(boolean hwAec, boolean swAec, float uplinkGain, float kwsThr, float kwsScore) {

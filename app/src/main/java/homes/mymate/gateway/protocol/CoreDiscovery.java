@@ -277,7 +277,8 @@ public final class CoreDiscovery {
             return null;
         }
         String expectedId = expectedCoreId != null ? expectedCoreId.trim() : "";
-        String cleanToken = bearerToken != null ? bearerToken.trim() : "";
+        String cleanToken = CoreApiClient.sanitizeBearerToken(bearerToken);
+        String urlHost = DeviceRoutingPolicy.formatHostForUrl(host.trim());
         long startNs = System.nanoTime();
 
         // Step 1: Unauthenticated identity preflight via GET /api/v0/auth
@@ -293,7 +294,7 @@ public final class CoreDiscovery {
 
         HttpURLConnection authConn = null;
         try {
-            URL authUrl = new URL("http://" + host + ":" + webPort + "/api/v0/auth");
+            URL authUrl = new URL("http://" + urlHost + ":" + webPort + "/api/v0/auth");
             authConn = (HttpURLConnection) authUrl.openConnection(Proxy.NO_PROXY);
             authConn.setConnectTimeout(timeoutMs);
             authConn.setReadTimeout(timeoutMs);
@@ -304,16 +305,18 @@ public final class CoreDiscovery {
             authHttpResponded = (authCode > 0);
             if (authCode == 200) {
                 String authBody = readBody(authConn);
-                if (authBody.contains("configured") && authBody.trim().startsWith("{")) {
+                if (authBody.trim().startsWith("{")) {
                     Map<String, Object> authObj = MiniJson.parseObject(authBody);
-                    authCoreId = MiniJson.getString(authObj, "core_id", "").trim();
-                    authPaired = MiniJson.getBoolean(authObj, "configured", false);
-                    authLanExempt = MiniJson.getBoolean(authObj, "lan_gateway_exempt", false);
-                    authVoiceOpen = MiniJson.getBoolean(authObj, "voice_gateway_open", false);
-                    authGwPort = MiniJson.getInt(authObj, "gateway_port", defaultGatewayPort);
-                    authRoomName = MiniJson.getString(authObj, "room_name", "");
-                    authAssistantName = MiniJson.getString(authObj, "assistant_name", "Home Mate");
-                    authOk = true;
+                    if (authObj.containsKey("configured")) {
+                        authCoreId = MiniJson.getString(authObj, "core_id", "").trim();
+                        authPaired = MiniJson.getBoolean(authObj, "configured", false);
+                        authLanExempt = MiniJson.getBoolean(authObj, "lan_gateway_exempt", false);
+                        authVoiceOpen = MiniJson.getBoolean(authObj, "voice_gateway_open", false);
+                        authGwPort = MiniJson.getInt(authObj, "gateway_port", defaultGatewayPort);
+                        authRoomName = MiniJson.getString(authObj, "room_name", "");
+                        authAssistantName = MiniJson.getString(authObj, "assistant_name", "Home Mate");
+                        authOk = true;
+                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -351,7 +354,7 @@ public final class CoreDiscovery {
         // Step 2: Query /api/v0/status (unauthenticated unless core_id matched expectedCoreId)
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("http://" + host + ":" + webPort + "/api/v0/status");
+            URL url = new URL("http://" + urlHost + ":" + webPort + "/api/v0/status");
             conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
@@ -591,58 +594,66 @@ public final class CoreDiscovery {
         return 2;
     }
 
+    private static int[] parseIpv4Octets(String ip) {
+        if (ip == null) {
+            return null;
+        }
+        String trimmed = ip.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        String[] parts = trimmed.split("\\.", -1);
+        if (parts.length != 4) {
+            return null;
+        }
+        int[] out = new int[4];
+        for (int i = 0; i < 4; i++) {
+            String p = parts[i];
+            if (p.isEmpty() || p.length() > 3) {
+                return null;
+            }
+            int val = 0;
+            for (int j = 0; j < p.length(); j++) {
+                char c = p.charAt(j);
+                if (c < '0' || c > '9') {
+                    return null;
+                }
+                val = val * 10 + (c - '0');
+            }
+            if (val > 255) {
+                return null;
+            }
+            out[i] = val;
+        }
+        return out;
+    }
+
+    public static boolean isLoopbackIpv4(String ip) {
+        int[] oct = parseIpv4Octets(ip);
+        return oct != null && oct[0] == 127;
+    }
+
     public static boolean isPrivateOrTailscaleIp(String ip) {
         return isRfc1918PrivateIp(ip) || isTailscaleIp(ip);
     }
 
     public static boolean isTailscaleIp(String ip) {
-        if (ip == null) {
-            return false;
-        }
-        String[] parts = ip.trim().split("\\.");
-        if (parts.length != 4) {
-            return false;
-        }
-        try {
-            int a = Integer.parseInt(parts[0]);
-            int b = Integer.parseInt(parts[1]);
-            int c = Integer.parseInt(parts[2]);
-            int d = Integer.parseInt(parts[3]);
-            if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) {
-                return false;
-            }
-            return a == 100 && b >= 64 && b <= 127;
-        } catch (NumberFormatException e) {
-            return false;
-        }
+        int[] oct = parseIpv4Octets(ip);
+        return oct != null && oct[0] == 100 && oct[1] >= 64 && oct[1] <= 127;
     }
 
     public static boolean isRfc1918PrivateIp(String ip) {
-        if (ip == null) {
+        int[] oct = parseIpv4Octets(ip);
+        if (oct == null) {
             return false;
         }
-        String[] parts = ip.trim().split("\\.");
-        if (parts.length != 4) {
-            return false;
+        if (oct[0] == 10) {
+            return true;
         }
-        try {
-            int a = Integer.parseInt(parts[0]);
-            int b = Integer.parseInt(parts[1]);
-            int c = Integer.parseInt(parts[2]);
-            int d = Integer.parseInt(parts[3]);
-            if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) {
-                return false;
-            }
-            if (a == 10) {
-                return true;
-            }
-            if (a == 192 && b == 168) {
-                return true;
-            }
-            return a == 172 && b >= 16 && b <= 31;
-        } catch (NumberFormatException e) {
-            return false;
+        if (oct[0] == 192 && oct[1] == 168) {
+            return true;
         }
+        return oct[0] == 172 && oct[1] >= 16 && oct[1] <= 31;
     }
 
     public static List<DiscoveredCore> scanLan(
@@ -1027,16 +1038,17 @@ public final class CoreDiscovery {
         return new ArrayList<String>(prefixes);
     }
 
+    private static final int MAX_PROBE_BODY_CHARS = 16 * 1024;
+
     private static String readBody(HttpURLConnection conn) {
         StringBuilder sb = new StringBuilder();
         try (BufferedReader br = new BufferedReader(
                 new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                sb.append(line);
-                if (sb.length() > 8192) {
-                    break;
-                }
+            char[] buf = new char[2048];
+            int r;
+            while ((r = br.read(buf)) != -1 && sb.length() < MAX_PROBE_BODY_CHARS) {
+                int take = Math.min(r, MAX_PROBE_BODY_CHARS - sb.length());
+                sb.append(buf, 0, take);
             }
         } catch (Throwable ignored) {
         }

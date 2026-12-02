@@ -114,8 +114,54 @@ public final class ReleaseUpdater {
     }
 
     /**
+     * Validates a GitHub release tag extracted from a redirect {@code Location} header (M-5):
+     * allows only {@code [A-Za-z0-9._+-]} and rejects path traversal sequences ({@code ..}).
+     */
+    public static boolean isValidReleaseTag(String tag) {
+        if (tag == null || tag.isEmpty() || tag.length() > 128 || ".".equals(tag) || tag.contains("..")) {
+            return false;
+        }
+        for (int i = 0; i < tag.length(); i++) {
+            char c = tag.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == '+' || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Enforces {@code https://} for all public hosts while preserving {@code http://} for
+     * private LAN / Tailscale / loopback self-hosted mirrors (M-5).
+     */
+    public static boolean isAllowedUpdateUrl(String url) {
+        if (!isHttpUrl(url)) {
+            return false;
+        }
+        try {
+            URL u = new URL(url.trim());
+            String scheme = u.getProtocol() != null ? u.getProtocol().toLowerCase(Locale.US) : "";
+            String host = u.getHost() != null ? u.getHost().trim() : "";
+            if (host.isEmpty()) {
+                return false;
+            }
+            if ("https".equals(scheme)) {
+                return true;
+            }
+            return "http".equals(scheme) && CoreApiClient.isPrivateOrTailscaleHost(host);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
      * Extracts the release tag from a GitHub {@code /releases/latest} 302 {@code Location} header
-     * (e.g. {@code .../releases/tag/v2.3.19} -> {@code v2.3.19}). Returns empty string if no tag.
+     * (e.g. {@code .../releases/tag/v2.3.19} -> {@code v2.3.19}). Returns empty string if no tag
+     * or if the tag fails strict character / traversal validation.
      */
     public static String parseTagFromRedirectLocation(String location) {
         if (location == null) {
@@ -134,7 +180,8 @@ public final class ReleaseUpdater {
         if (h >= 0) tag = tag.substring(0, h);
         int slash = tag.indexOf('/');
         if (slash >= 0) tag = tag.substring(0, slash);
-        return tag.trim();
+        String clean = tag.trim();
+        return isValidReleaseTag(clean) ? clean : "";
     }
 
     private static UpdateResult checkGitHubRelease(
@@ -142,9 +189,9 @@ public final class ReleaseUpdater {
             String currentVersionName,
             String apiUrl,
             boolean preferArm64) {
-        if (!isHttpUrl(apiUrl)) {
+        if (!isAllowedUpdateUrl(apiUrl)) {
             return new UpdateResult(false, false, currentVersionCode, currentVersionCode,
-                    "", "", "", "Invalid update URL scheme");
+                    "", "", "", "Invalid or insecure update URL scheme");
         }
         if (isGitHubWebReleasesUrl(apiUrl)) {
             return checkGitHubWebRedirect(currentVersionCode, currentVersionName, apiUrl, preferArm64);
@@ -198,9 +245,9 @@ public final class ReleaseUpdater {
             String currentVersionName,
             String webLatestUrl,
             boolean preferArm64) {
-        if (!isHttpUrl(webLatestUrl)) {
+        if (!isAllowedUpdateUrl(webLatestUrl)) {
             return new UpdateResult(false, false, currentVersionCode, currentVersionCode,
-                    "", "", "", "Invalid update URL scheme");
+                    "", "", "", "Invalid or insecure update URL scheme");
         }
         HttpURLConnection conn = null;
         try {
@@ -241,16 +288,17 @@ public final class ReleaseUpdater {
                         ? ("HomeMate-Gateway-" + tag + "-full-arm64.apk")
                         : ("HomeMate-Gateway-" + tag + "-universal.apk");
                 String downloadUrl = repoBase + "/releases/download/" + tag + "/" + apkName;
+                boolean urlAllowed = isAllowedUpdateUrl(downloadUrl);
                 boolean newer = !latestName.isEmpty()
                         && compareSemver(latestName, stripVersionPrefix(currentVersionName)) > 0
-                        && isHttpUrl(downloadUrl);
+                        && urlAllowed;
                 return new UpdateResult(
                         newer,
                         false,
                         currentVersionCode,
                         newer ? currentVersionCode + 1 : currentVersionCode,
                         latestName,
-                        downloadUrl,
+                        urlAllowed ? downloadUrl : "",
                         "GitHub Release " + tag,
                         null);
             }
@@ -280,7 +328,7 @@ public final class ReleaseUpdater {
         String htmlUrl = MiniJson.getString(obj, "html_url", "").trim();
         String notes = MiniJson.getString(obj, "body", "").trim();
         String downloadUrl = selectBestApkAssetUrl(MiniJson.getList(obj, "assets"), preferArm64);
-        if (downloadUrl.isEmpty() && isHttpUrl(htmlUrl)) {
+        if (downloadUrl.isEmpty() && isAllowedUpdateUrl(htmlUrl)) {
             downloadUrl = htmlUrl;
         }
         boolean newer = !latestName.isEmpty()
@@ -313,7 +361,7 @@ public final class ReleaseUpdater {
             Map<String, Object> asset = (Map<String, Object>) item;
             String name = MiniJson.getString(asset, "name", "").trim().toLowerCase(Locale.US);
             String url = MiniJson.getString(asset, "browser_download_url", "").trim();
-            if (!name.endsWith(".apk") || !isHttpUrl(url)) {
+            if (!name.endsWith(".apk") || !isAllowedUpdateUrl(url)) {
                 continue;
             }
             if (anyApkUrl.isEmpty()) {
@@ -353,6 +401,10 @@ public final class ReleaseUpdater {
                     "", "", "", "No update source configured");
         }
         String urlStr = baseUrl.endsWith(".json") ? baseUrl : (baseUrl + "/version.json");
+        if (!isAllowedUpdateUrl(urlStr)) {
+            return new UpdateResult(false, false, currentVersionCode, currentVersionCode,
+                    "", "", "", "HTTPS required for public update mirror");
+        }
         String assetBase = baseUrl.endsWith(".json")
                 ? baseUrl.substring(0, Math.max(0, baseUrl.lastIndexOf('/')))
                 : baseUrl;
@@ -378,13 +430,14 @@ public final class ReleaseUpdater {
             String curClean = stripVersionPrefix(currentVersionName);
             boolean newer = latestCode > currentVersionCode
                     || (!curClean.isEmpty() && compareSemver(latestName, curClean) > 0);
+            boolean urlAllowed = isAllowedUpdateUrl(resolvedApkUrl);
             return new UpdateResult(
-                    newer && isHttpUrl(resolvedApkUrl),
+                    newer && urlAllowed,
                     false,
                     currentVersionCode,
                     latestCode,
                     latestName,
-                    resolvedApkUrl,
+                    urlAllowed ? resolvedApkUrl : "",
                     notes,
                     null);
         } catch (Throwable t) {

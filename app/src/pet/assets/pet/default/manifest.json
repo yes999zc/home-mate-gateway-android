@@ -1,0 +1,96 @@
+{
+  "spec_version": 1,
+  "id": "xiaorui-lumen-default",
+  "name_zh": "小瑞 · 暖灯星灵",
+  "name_en": "Xiao Rui · Lumen Sprite",
+  "frame_width": 48,
+  "frame_height": 48,
+  "pixel_art": true,
+  "core_anchor": [
+    26,
+    32
+  ],
+  "core_glow_color": "#E5A952",
+  "states": {
+    "idle": {
+      "sprite": "sprites/idle.png",
+      "frames": 6,
+      "fps": 5,
+      "loop": true,
+      "focus": "core",
+      "audio_reactive": "none",
+      "mirror_on_left_edge": false
+    },
+    "listening": {
+      "sprite": "sprites/listening.png",
+      "frames": 4,
+      "fps": 6,
+      "loop": true,
+      "focus": "halo",
+      "audio_reactive": "none",
+      "mirror_on_left_edge": false
+    },
+    "thinking": {
+      "sprite": "sprites/thinking.png",
+      "frames": 6,
+      "fps": 6,
+      "loop": true,
+      "focus": "halo",
+      "audio_reactive": "none",
+      "mirror_on_left_edge": false
+    },
+    "speaking": {
+      "sprite": "sprites/speaking.png",
+      "frames": 4,
+      "fps": 8,
+      "loop": true,
+      "focus": "core",
+      "audio_reactive": "voice",
+      "mirror_on_left_edge": false
+    },
+    "music": {
+      "sprite": "sprites/music.png",
+      "frames": 4,
+      "fps": 6,
+      "loop": true,
+      "focus": "music",
+      "audio_reactive": "bass",
+      "mirror_on_left_edge": false
+    },
+    "sleep": {
+      "sprite": "sprites/sleep.png",
+      "frames": 4,
+      "fps": 3,
+      "loop": true,
+      "focus": "none",
+      "audio_reactive": "none",
+      "mirror_on_left_edge": false
+    },
+    "drag": {
+      "sprite": "sprites/drag.png",
+      "frames": 4,
+      "fps": 8,
+      "loop": true,
+      "focus": "none",
+      "audio_reactive": "none",
+      "mirror_on_left_edge": false
+    },
+    "peek": {
+      "sprite": "sprites/peek.png",
+      "frames": 4,
+      "fps": 4,
+      "loop": true,
+      "focus": "none",
+      "audio_reactive": "none",
+      "mirror_on_left_edge": true
+    }
+  },
+  "reserved_b_states": [
+    "happy",
+    "curious",
+    "surprised",
+    "pat",
+    "poke",
+    "remind"
+  ]
+}

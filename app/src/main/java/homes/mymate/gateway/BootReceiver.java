@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Log;
 
 /**
@@ -25,6 +26,7 @@ public final class BootReceiver extends BroadcastReceiver {
     private static final String TAG = "HomeMateBoot";
     private static final String BOOT_CHANNEL_ID = "home_mate_boot_resume";
     private static final int BOOT_NOTIFICATION_ID = 8933;
+    private static final long MAX_QUICKBOOT_UPTIME_MS = 5L * 60_000L;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -32,9 +34,13 @@ public final class BootReceiver extends BroadcastReceiver {
             return;
         }
         String action = intent.getAction();
-        boolean isBoot = Intent.ACTION_BOOT_COMPLETED.equals(action)
-                || "android.intent.action.QUICKBOOT_POWERON".equals(action);
-        if (!isBoot) {
+        boolean isStandardBoot = Intent.ACTION_BOOT_COMPLETED.equals(action);
+        boolean isQuickBoot = "android.intent.action.QUICKBOOT_POWERON".equals(action);
+        if (!isStandardBoot && !isQuickBoot) {
+            return;
+        }
+        if (isQuickBoot && SystemClock.elapsedRealtime() > MAX_QUICKBOOT_UPTIME_MS) {
+            Log.w(TAG, "Ignoring late QUICKBOOT_POWERON broadcast (uptimeMs=" + SystemClock.elapsedRealtime() + ")");
             return;
         }
         GatewayConfig config = new GatewayConfig(context);

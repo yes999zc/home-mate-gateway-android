@@ -6,13 +6,17 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -37,6 +41,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import homes.mymate.gateway.pet.AssetPetSkinProvider;
+import homes.mymate.gateway.pet.FloatingPetController;
+import homes.mymate.gateway.pet.PetConfigStore;
+import homes.mymate.gateway.pet.PetDirective;
+import homes.mymate.gateway.pet.PetStateArbitrator;
 import homes.mymate.gateway.protocol.AcousticGuard;
 import homes.mymate.gateway.protocol.BoundedTwoTierQueue;
 import homes.mymate.gateway.protocol.CoreApiClient;
@@ -63,6 +72,7 @@ import homes.mymate.gateway.protocol.TranscriptStateStore;
 public final class GatewayService extends Service {
 
     public static final String EXTRA_FROM_BOOT = "extra_from_boot";
+    public static final String ACTION_SUMMON_FLOATING_PET = "homes.mymate.gateway.ACTION_SUMMON_FLOATING_PET";
     private static final String CHANNEL_ID = "home_mate_gateway_channel";
     private static final int NOTIFICATION_ID = 8932;
     private static final int MAX_LOG_LINES = 120;
@@ -234,10 +244,22 @@ public final class GatewayService extends Service {
     private final TranscriptStateStore transcriptState = new TranscriptStateStore(transcriptSyncLock);
     private Thread connectionThread;
     private Thread apiPollThread;
+    private final Object apiPollWakeLock = new Object();
+    private boolean apiPollWakeRequested = false;
     private volatile Socket activeSocket;
     private volatile TwoTierOutboundTransport activeTxTransport;
     private volatile NorthboundSession activeSession;
     private volatile UiTelemetryListener uiListener;
+    private volatile AudioEngine.EnergyListener uiEnergyListener;
+    private volatile FloatingPetController floatingPetController;
+    private volatile boolean floatingPetDismissedViaOverlay = false;
+    private volatile String lastNotificationStatusText = "Connecting to Home Mate Core...";
+    private final Object floatingPetTelemetryLock = new Object();
+    private boolean floatingPetBubbleSeeded = false;
+    private volatile String lastFloatingPetBubbleKey = "";
+    private volatile long lastFloatingPetVoiceActiveMs = 0L;
+    private String lastFloatingPetAssistantState = "idle";
+    private long lastFloatingPetBgRefreshMs = 0L;
 
     // Live telemetry
     private volatile String connectionStatus = "Connecting...";
@@ -308,10 +330,11 @@ public final class GatewayService extends Service {
             @Override
             public void run() {
                 String token = config.getBearerTokenForHost(req.host);
+                String expectedCoreId = config.getCoreIdForHost(req.host);
                 CoreApiClient.ActionOutcome outcome = CoreApiClient.decideConfirmationWithResult(
                         req.host, req.webPort, req.actionId,
                         req.expectedState, req.expectedRevision,
-                        approve, token);
+                        approve, token, expectedCoreId);
                 boolean ok = outcome.ok;
                 if (outcome.authRequired) {
                     noteApiAuthFailure(req.host, true, confCoreEpoch, false);
@@ -711,6 +734,20 @@ public final class GatewayService extends Service {
 
         hardwareAdapter = HardwareAdapter.Factory.createAndAttach(config.isR1HookEnabled());
 
+        audioEngine.setEnergyListener(new AudioEngine.EnergyListener() {
+            @Override
+            public void onLiveAudioEnergy(double rmsDbfs, double bassDbfs, boolean isMusic) {
+                AudioEngine.EnergyListener uiEl = uiEnergyListener;
+                if (uiEl != null) {
+                    uiEl.onLiveAudioEnergy(rmsDbfs, bassDbfs, isMusic);
+                }
+                FloatingPetController pet = floatingPetController;
+                if (pet != null && pet.isAttached()) {
+                    pet.onLiveAudioEnergy(rmsDbfs, bassDbfs, isMusic);
+                }
+            }
+        });
+
         registerNetworkCallback();
         // P1-4: Defer startGatewayLoop() (and AudioRecord creation) until onStartCommand() / onBind()
         // inspects EXTRA_FROM_BOOT and establishes the true FGS type (avoiding silenced boot AudioRecord).
@@ -719,8 +756,11 @@ public final class GatewayService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         boolean prevMicFgs = micFgsGranted;
-        if (intent != null && intent.getBooleanExtra(EXTRA_FROM_BOOT, false)) {
-            fromBootRestricted = (Build.VERSION.SDK_INT >= 30);
+        boolean requestedFromBoot = intent != null && intent.getBooleanExtra(EXTRA_FROM_BOOT, false);
+        if (requestedFromBoot) {
+            if (!serviceRunning && !micFgsGranted) {
+                fromBootRestricted = (Build.VERSION.SDK_INT >= 30);
+            }
         } else {
             fromBootRestricted = false;
         }
@@ -729,6 +769,11 @@ public final class GatewayService extends Service {
             startGatewayLoop();
         } else {
             syncCaptureWithFgsState(prevMicFgs);
+        }
+        if (intent != null && ACTION_SUMMON_FLOATING_PET.equals(intent.getAction())) {
+            restoreFloatingPetFromNotification();
+        } else {
+            syncFloatingPetState();
         }
         return START_STICKY;
     }
@@ -743,6 +788,7 @@ public final class GatewayService extends Service {
         } else {
             syncCaptureWithFgsState(prevMicFgs);
         }
+        syncFloatingPetState();
         return binder;
     }
 
@@ -757,10 +803,24 @@ public final class GatewayService extends Service {
         } else {
             syncCaptureWithFgsState(prevMicFgs);
         }
+        syncFloatingPetState();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        FloatingPetController pet = floatingPetController;
+        if (pet != null) {
+            pet.onConfigurationChanged(newConfig);
+        }
     }
 
     @Override
     public void onDestroy() {
+        if (floatingPetController != null) {
+            floatingPetController.destroy();
+            floatingPetController = null;
+        }
         unregisterNetworkCallback();
         stopGatewayLoop();
         ioExecutor.shutdownNow();
@@ -783,14 +843,328 @@ public final class GatewayService extends Service {
         this.uiListener = listener;
         this.uiForeground = (listener != null);
         if (uiForeground) {
+            wakeApiPollLoop();
             refreshCoreSnapshotNow();
         }
     }
 
     public void setLiveEnergyListener(AudioEngine.EnergyListener listener) {
-        if (audioEngine != null) {
-            audioEngine.setEnergyListener(listener);
+        this.uiEnergyListener = listener;
+    }
+
+    public boolean isFullDuplexActive() {
+        NorthboundSession s = activeSession;
+        if (s != null) {
+            return "full".equalsIgnoreCase(s.getDuplexMode());
         }
+        CoreApiClient.CoreSnapshot snap = transcriptState.getSnapshot();
+        return snap != null && "full".equalsIgnoreCase(snap.duplexMode);
+    }
+
+    private boolean shouldAllowFloatingPetByDevice() {
+        if (config == null) {
+            return false;
+        }
+        boolean assetsOk = AssetPetSkinProvider.isPetFeatureAvailable(this);
+        DeviceProfile dp = DeviceProfile.resolve(this, config.getDeviceProfileId(), isR1HardwareDetected());
+        boolean allowed = PetConfigStore.shouldAllowFloatingPet(
+                dp.effectiveFormFactor.id, config.isKioskHomeEnabled(), assetsOk);
+        return allowed && FloatingPetController.canDrawOverlays(this);
+    }
+
+    private boolean shouldEnableFloatingPet() {
+        return shouldAllowFloatingPetByDevice()
+                && config != null
+                && config.isFloatingPetEnabled();
+    }
+
+    public void syncFloatingPetState() {
+        syncFloatingPetState(false);
+    }
+
+    public void syncFloatingPetState(boolean clearDismissedNotice) {
+        if (!shouldEnableFloatingPet()) {
+            boolean hadDismissedNotice = floatingPetDismissedViaOverlay;
+            if (clearDismissedNotice || !shouldAllowFloatingPetByDevice()) {
+                floatingPetDismissedViaOverlay = false;
+            }
+            if (floatingPetController != null) {
+                floatingPetController.setEnabled(false);
+            }
+            resetFloatingPetBubbleBaseline();
+            if (hadDismissedNotice && !floatingPetDismissedViaOverlay) {
+                updateNotification(lastNotificationStatusText);
+            }
+            return;
+        }
+
+        boolean hadDismissedNotice = floatingPetDismissedViaOverlay;
+        floatingPetDismissedViaOverlay = false;
+        boolean wasEnabled = floatingPetController != null && floatingPetController.isEnabled();
+        ensureFloatingPetControllerCreated();
+        boolean seededNow = true;
+        if (!wasEnabled) {
+            seededNow = seedFloatingPetBubbleKeyFromSnapshot();
+        }
+        floatingPetController.setEnabled(true);
+        pushFloatingPetTelemetry(true);
+        if (hadDismissedNotice) {
+            updateNotification(lastNotificationStatusText);
+        }
+        if (!wasEnabled && !seededNow) {
+            refreshCoreSnapshotNow();
+        }
+    }
+
+    public void notifyFloatingPetConfigChanged() {
+        if (floatingPetController != null) {
+            floatingPetController.onConfigChangedFromUi();
+        }
+    }
+
+    public void restoreFloatingPetFromNotification() {
+        if (!shouldAllowFloatingPetByDevice()) {
+            syncFloatingPetState(true);
+            return;
+        }
+        floatingPetDismissedViaOverlay = false;
+        if (config != null && !config.isFloatingPetEnabled()) {
+            config.setFloatingPetEnabled(true);
+        }
+        syncFloatingPetState(true);
+        notifyUi();
+        updateNotification(lastNotificationStatusText);
+    }
+
+    /** Phase-B hook: applies a Core {@code pet_event} directive to the floating pet overlay. */
+    public void applyPetDirective(PetDirective directive) {
+        FloatingPetController pet = floatingPetController;
+        if (pet != null && pet.isAttached()) {
+            pet.applyCoreDirective(directive);
+        }
+    }
+
+    private synchronized void ensureFloatingPetControllerCreated() {
+        if (floatingPetController != null) {
+            return;
+        }
+        floatingPetController = new FloatingPetController(this, config, new FloatingPetController.HostCallback() {
+            @Override
+            public void onTapWakeHalfDuplex() {
+                if (connected) {
+                    triggerManualWake(resolvePreferredWakeKeyword());
+                } else {
+                    onOpenMainApp();
+                }
+            }
+
+            @Override
+            public void onSetFullDuplex(final boolean fullDuplex) {
+                applyDeviceModeAsync(fullDuplex ? "full" : "half", null, null, null, new ModeApplyCallback() {
+                    @Override
+                    public void onModeApplied(final boolean ok, boolean authRequired) {
+                        if (!ok) {
+                            FloatingPetController pet = floatingPetController;
+                            if (pet != null) {
+                                pet.clearPendingDuplexChange();
+                            }
+                            pushFloatingPetTelemetry();
+                        }
+                        new Handler(Looper.getMainLooper()).post(new Runnable() {
+                            @Override
+                            public void run() {
+                                String msg = ok
+                                        ? I18n.t(config.getLanguage(), fullDuplex ? "pet_toast_full_on" : "pet_toast_full_off")
+                                        : I18n.t(config.getLanguage(), "mode_save_failed");
+                                Toast.makeText(GatewayService.this, msg, Toast.LENGTH_SHORT).show();
+                            }
+                        });
+                    }
+                });
+            }
+
+            @Override
+            public void onToggleMute() {
+                toggleMute();
+            }
+
+            @Override
+            public void onOpenMainApp() {
+                try {
+                    Intent launch = new Intent(GatewayService.this, MainActivity.class);
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    startActivity(launch);
+                } catch (Throwable ignored) {
+                }
+            }
+
+            @Override
+            public void onTemporaryHideChanged(boolean hidden) {
+                if (hidden) {
+                    floatingPetDismissedViaOverlay = true;
+                    if (config != null && config.isFloatingPetEnabled()) {
+                        config.setFloatingPetEnabled(false);
+                    }
+                    resetFloatingPetBubbleBaseline();
+                    notifyUi();
+                } else {
+                    floatingPetDismissedViaOverlay = false;
+                }
+                updateNotification(lastNotificationStatusText);
+            }
+
+            @Override
+            public boolean isFullDuplexActive() {
+                return GatewayService.this.isFullDuplexActive();
+            }
+
+            @Override
+            public boolean isMuted() {
+                return GatewayService.this.isMuted();
+            }
+        });
+    }
+
+    private static boolean isVoiceActiveAssistantState(String state) {
+        if (state == null) {
+            return false;
+        }
+        return "listening".equalsIgnoreCase(state)
+                || "hearing".equalsIgnoreCase(state)
+                || "thinking".equalsIgnoreCase(state)
+                || "speaking".equalsIgnoreCase(state);
+    }
+
+    private static String buildFloatingPetBubbleKey(CoreApiClient.ChatEntry entry) {
+        return entry.role + "|" + entry.tsMs + "|" + entry.text;
+    }
+
+    private void resetFloatingPetBubbleBaseline() {
+        synchronized (floatingPetTelemetryLock) {
+            floatingPetBubbleSeeded = false;
+            lastFloatingPetBubbleKey = "";
+            lastFloatingPetVoiceActiveMs = 0L;
+            lastFloatingPetAssistantState = "idle";
+            lastFloatingPetBgRefreshMs = 0L;
+        }
+    }
+
+    private boolean seedFloatingPetBubbleKeyFromSnapshot() {
+        CoreApiClient.CoreSnapshot snap = transcriptState.getSnapshot();
+        if (snap == null || !snap.reachable) {
+            return false;
+        }
+        String key = "";
+        if (snap.transcript != null && !snap.transcript.isEmpty()) {
+            CoreApiClient.ChatEntry last = snap.transcript.get(snap.transcript.size() - 1);
+            if (last != null && last.text != null && !last.text.trim().isEmpty()) {
+                key = buildFloatingPetBubbleKey(last);
+            }
+        }
+        synchronized (floatingPetTelemetryLock) {
+            floatingPetBubbleSeeded = true;
+            lastFloatingPetBubbleKey = key;
+        }
+        return true;
+    }
+
+    private void pushFloatingPetTelemetry() {
+        pushFloatingPetTelemetry(false);
+    }
+
+    private void pushFloatingPetTelemetry(boolean allowPendingEnable) {
+        FloatingPetController pet = floatingPetController;
+        if (pet == null || (!allowPendingEnable && !pet.isEnabled())) {
+            return;
+        }
+        CoreApiClient.CoreSnapshot snap = transcriptState.getSnapshot();
+        boolean musicActive = isLocalMediaPlaying() || (snap != null && snap.musicActive);
+        String st = assistantState != null ? assistantState : "idle";
+        long now = System.currentTimeMillis();
+        boolean voiceActive = isVoiceActiveAssistantState(st);
+        boolean shouldWakePoll = false;
+        boolean shouldRefreshSnapshot = false;
+        String bubbleTextToShow = null;
+
+        synchronized (floatingPetTelemetryLock) {
+            boolean wasVoiceActive = isVoiceActiveAssistantState(lastFloatingPetAssistantState);
+            boolean stateChanged = !st.equalsIgnoreCase(lastFloatingPetAssistantState);
+            lastFloatingPetAssistantState = st;
+
+            if (voiceActive || wasVoiceActive) {
+                lastFloatingPetVoiceActiveMs = now;
+            }
+
+            if (!uiForeground && pet.isAttached() && config.isFloatingPetBubbleEnabled()) {
+                boolean turnStarted = voiceActive && !wasVoiceActive;
+                boolean turnEnded = wasVoiceActive && !voiceActive;
+                if (turnStarted || turnEnded) {
+                    shouldWakePoll = true;
+                }
+                if (stateChanged) {
+                    boolean isSpeakingOrEnd = "speaking".equalsIgnoreCase(st) || turnEnded;
+                    boolean isThinking = "thinking".equalsIgnoreCase(st);
+                    long minIntervalMs = isSpeakingOrEnd ? 150L : 500L;
+                    if ((isSpeakingOrEnd || isThinking) && (now - lastFloatingPetBgRefreshMs >= minIntervalMs)) {
+                        lastFloatingPetBgRefreshMs = now;
+                        shouldRefreshSnapshot = true;
+                    }
+                }
+            }
+
+            // Forward newest assistant/user reply into the floating inward speech bubble
+            if (snap != null && snap.reachable && config.isFloatingPetBubbleEnabled()) {
+                if (snap.transcript == null || snap.transcript.isEmpty()) {
+                    floatingPetBubbleSeeded = true;
+                    lastFloatingPetBubbleKey = "";
+                } else {
+                    CoreApiClient.ChatEntry last = snap.transcript.get(snap.transcript.size() - 1);
+                    if (last != null && last.text != null && !last.text.trim().isEmpty()) {
+                        String key = buildFloatingPetBubbleKey(last);
+                        if (!key.equals(lastFloatingPetBubbleKey)) {
+                            boolean show = PetStateArbitrator.shouldShowTranscriptBubble(
+                                    floatingPetBubbleSeeded, lastFloatingPetBubbleKey, key, last.role,
+                                    last.tsMs, lastFloatingPetVoiceActiveMs, now);
+                            floatingPetBubbleSeeded = true;
+                            lastFloatingPetBubbleKey = key;
+                            if (show) {
+                                bubbleTextToShow = last.text;
+                            }
+                        } else if (!floatingPetBubbleSeeded) {
+                            floatingPetBubbleSeeded = true;
+                        }
+                    } else if (!floatingPetBubbleSeeded) {
+                        floatingPetBubbleSeeded = true;
+                    }
+                }
+            }
+        }
+
+        pet.onTelemetryUpdated(isAnyOnline(), isMuted(), st, musicActive, isFullDuplexActive());
+        if (bubbleTextToShow != null) {
+            pet.showTranscriptBubble(bubbleTextToShow);
+        }
+        if (shouldWakePoll) {
+            wakeApiPollLoop();
+        }
+        if (shouldRefreshSnapshot) {
+            refreshCoreSnapshotNow();
+        }
+    }
+
+    private void wakeApiPollLoop() {
+        synchronized (apiPollWakeLock) {
+            apiPollWakeRequested = true;
+            apiPollWakeLock.notifyAll();
+        }
+    }
+
+    private boolean isFloatingPetBubblePollingNeeded() {
+        FloatingPetController pet = floatingPetController;
+        if (pet == null || !pet.isAttached() || !config.isFloatingPetBubbleEnabled()) {
+            return false;
+        }
+        return (System.currentTimeMillis() - lastFloatingPetVoiceActiveMs) < 18_000L;
     }
 
     public boolean isConnected() { return connected; }
@@ -917,6 +1291,7 @@ public final class GatewayService extends Service {
 
     private void resetCoreSwitchState() {
         transcriptState.resetForCoreSwitch();
+        resetFloatingPetBubbleBaseline();
         pendingConfirmation = null;
         lastFailedReflexSyncHash = "";
         voiceAuthRequired = false;
@@ -936,6 +1311,7 @@ public final class GatewayService extends Service {
         // Advance Core-switch epoch BEFORE resetting snapshot so in-flight HTTP polls for the
         // previous Core cannot overwrite the newly selected Core's snapshot or KWS reflex table.
         resetCoreSwitchState();
+        CoreApiClient.clearVerifiedCoreIdentityCache();
         intentionalReconnect.set(true);
         closeActiveSocket();
         Thread ct = connectionThread;
@@ -1076,7 +1452,7 @@ public final class GatewayService extends Service {
                 String targetDev = resolveEffectiveDeviceId();
                 CoreApiClient.ActionOutcome outcome = CoreApiClient.updateDeviceModeWithResult(
                         host, webPort, targetDev,
-                        duplex, bargeIn, wakeAck, wakeArbitration, token);
+                        duplex, bargeIn, wakeAck, wakeArbitration, token, expectedCoreId);
                 boolean ok = outcome.ok;
                 if (outcome.authRequired) {
                     noteApiAuthFailure(host, true, epoch, false);
@@ -1166,6 +1542,7 @@ public final class GatewayService extends Service {
         final String host = config.getCoreHost();
         final int webPort = config.getWebPort();
         final String token = config.getBearerToken();
+        final String expectedCoreId = config.getActiveCoreId();
         final boolean manageOnly = config.isManageOnly();
         final long epoch = transcriptState.getCoreSwitchEpoch();
         final String directAction = "android_media_session".equals(source)
@@ -1226,7 +1603,7 @@ public final class GatewayService extends Service {
                 }
                 if (route == DeviceRoutingPolicy.UtteranceRoute.MANAGE_ONLY_MEDIA_CONTROL) {
                     CoreApiClient.ActionOutcome mediaOutcome = CoreApiClient.controlRemoteMediaWithResult(
-                            host, webPort, resolveEffectiveDeviceId(), directAction, token);
+                            host, webPort, resolveEffectiveDeviceId(), directAction, token, expectedCoreId);
                     if (mediaOutcome.authRequired) {
                         noteApiAuthFailure(host, true, epoch, true);
                     }
@@ -1243,7 +1620,7 @@ public final class GatewayService extends Service {
                 }
                 notifyUi();
                 CoreApiClient.ChatReply reply = CoreApiClient.sendChatTextWithReply(
-                        host, webPort, ticket.prevSessionId, token, clean);
+                        host, webPort, ticket.prevSessionId, token, clean, expectedCoreId);
                 if (transcriptState.getCoreSwitchEpoch() == epoch) {
                     if (reply.authRequired) {
                         noteApiAuthFailure(host, true, epoch, true);
@@ -1444,7 +1821,7 @@ public final class GatewayService extends Service {
             @Override
             public void run() {
                 CoreApiClient.ChatReply reply = CoreApiClient.sendChatTextWithReply(
-                        host, webPort, null, config.getBearerTokenForHost(host), text);
+                        host, webPort, null, config.getBearerTokenForHost(host), text, config.getCoreIdForHost(host));
                 if (reply.authRequired) {
                     noteApiAuthFailure(host, true, -1L, false);
                 }
@@ -1459,10 +1836,11 @@ public final class GatewayService extends Service {
             @Override
             public void run() {
                 String tok = config.getBearerTokenForHost(host);
+                String cid = config.getCoreIdForHost(host);
                 // MG-P0-01/02: require an explicit target deviceId for remote HTTP stop;
                 // never fall back to unbound POST /api/v0/chat.
                 CoreApiClient.ActionOutcome outcome = (deviceId != null && !deviceId.isEmpty())
-                        ? CoreApiClient.stopRemoteDeviceWithResult(host, webPort, deviceId, tok)
+                        ? CoreApiClient.stopRemoteDeviceWithResult(host, webPort, deviceId, tok, cid)
                         : CoreApiClient.ActionOutcome.failure(0);
                 if (outcome.authRequired) {
                     noteApiAuthFailure(host, true, -1L, false);
@@ -1482,8 +1860,9 @@ public final class GatewayService extends Service {
             @Override
             public void run() {
                 String tok = config.getBearerTokenForHost(host);
+                String cid = config.getCoreIdForHost(host);
                 CoreApiClient.ActionOutcome outcome = (deviceId != null && !deviceId.isEmpty())
-                        ? CoreApiClient.controlRemoteMediaWithResult(host, webPort, deviceId, action, tok)
+                        ? CoreApiClient.controlRemoteMediaWithResult(host, webPort, deviceId, action, tok, cid)
                         : CoreApiClient.ActionOutcome.failure(0);
                 if (outcome.authRequired) {
                     noteApiAuthFailure(host, true, -1L, false);
@@ -1500,8 +1879,9 @@ public final class GatewayService extends Service {
             @Override
             public void run() {
                 String tok = config.getBearerTokenForHost(host);
+                String cid = config.getCoreIdForHost(host);
                 CoreApiClient.ActionOutcome outcome = (deviceId != null && !deviceId.isEmpty())
-                        ? CoreApiClient.setRemoteDeviceVolumeWithResult(host, webPort, deviceId, linearVol, tok)
+                        ? CoreApiClient.setRemoteDeviceVolumeWithResult(host, webPort, deviceId, linearVol, tok, cid)
                         : CoreApiClient.ActionOutcome.failure(0);
                 if (outcome.authRequired) {
                     noteApiAuthFailure(host, true, -1L, false);
@@ -1543,6 +1923,7 @@ public final class GatewayService extends Service {
         final int webPort = config.getWebPort();
         final boolean manageOnly = config.isManageOnly();
         final String token = config.getBearerToken();
+        final String expectedCoreId = config.getActiveCoreId();
         final String targetDev = resolveEffectiveDeviceId();
         final CoreApiClient.CoreSnapshot snapAtCall = transcriptState.getSnapshot();
         sendAsync(new Runnable() {
@@ -1557,7 +1938,7 @@ public final class GatewayService extends Service {
                 }
                 String resolvedDev = targetDev;
                 CoreApiClient.ConversationHistoryResult res =
-                        CoreApiClient.fetchConversationHistory(host, webPort, targetDev, token);
+                        CoreApiClient.fetchConversationHistory(host, webPort, targetDev, token, expectedCoreId);
 
                 // In Manage-Only mode ONLY, if initial device has 0 messages, try first online device
                 if (manageOnly && res.ok && res.messages.isEmpty()) {
@@ -1573,7 +1954,7 @@ public final class GatewayService extends Service {
                     }
                     if (!fallbackDev.isEmpty()) {
                         CoreApiClient.ConversationHistoryResult alt =
-                                CoreApiClient.fetchConversationHistory(host, webPort, fallbackDev, token);
+                                CoreApiClient.fetchConversationHistory(host, webPort, fallbackDev, token, expectedCoreId);
                         if (alt.authRequired || (alt.ok && !alt.messages.isEmpty())) {
                             res = alt;
                             resolvedDev = fallbackDev;
@@ -1615,6 +1996,7 @@ public final class GatewayService extends Service {
         final String host = config.getCoreHost();
         final int webPort = config.getWebPort();
         final String token = config.getBearerToken();
+        final String expectedCoreId = config.getActiveCoreId();
         final String pinnedDev = transcriptState.getLastHistoryDeviceId();
         final String targetDev = (pinnedDev != null && !pinnedDev.isEmpty())
                 ? pinnedDev
@@ -1633,7 +2015,7 @@ public final class GatewayService extends Service {
                     // optimistic lock succeeds when a Core session exists.
                     if (sid.isEmpty()) {
                         CoreApiClient.ConversationHistoryResult probe =
-                                CoreApiClient.fetchConversationHistory(host, webPort, targetDev, token);
+                                CoreApiClient.fetchConversationHistory(host, webPort, targetDev, token, expectedCoreId);
                         if (probe.authRequired) {
                             noteApiAuthFailure(host, true, epoch, false);
                             if (callback != null) {
@@ -1656,7 +2038,7 @@ public final class GatewayService extends Service {
                         ok = true;
                     } else {
                         CoreApiClient.ActionOutcome outcome = CoreApiClient.clearDeviceConversation(
-                                host, webPort, targetDev, sid, includeArchived, token);
+                                host, webPort, targetDev, sid, includeArchived, token, expectedCoreId);
                         authRequired = outcome.authRequired;
                         if (outcome.authRequired) {
                             noteApiAuthFailure(host, true, epoch, false);
@@ -1892,6 +2274,7 @@ public final class GatewayService extends Service {
     }
 
     private void onNetworkTopologyChanged(boolean networkLost) {
+        CoreApiClient.clearVerifiedCoreIdentityCache();
         if (!serviceRunning) {
             return;
         }
@@ -2016,6 +2399,7 @@ public final class GatewayService extends Service {
             connectionThread = null;
         }
         if (apiPollThread != null) {
+            wakeApiPollLoop();
             apiPollThread.interrupt();
             apiPollThread = null;
         }
@@ -2046,7 +2430,7 @@ public final class GatewayService extends Service {
                 if (tx != null) {
                     tx.checkWriteStall();
                 }
-                if (uiForeground || audioEngine.hasActiveMediaPlayback()) {
+                if (uiForeground || audioEngine.hasActiveMediaPlayback() || isFloatingPetBubblePollingNeeded()) {
                     boolean fullFetch = (pollCount % 3 == 0);
                     pollCount++;
                     final long pollEpoch = transcriptState.getCoreSwitchEpoch();
@@ -2070,7 +2454,13 @@ public final class GatewayService extends Service {
                         notifyUi();
                     }
                 }
-                Thread.sleep(uiForeground ? 2000L : 8000L);
+                long sleepMs = (uiForeground || isFloatingPetBubblePollingNeeded()) ? 2000L : 8000L;
+                synchronized (apiPollWakeLock) {
+                    if (!apiPollWakeRequested && serviceRunning) {
+                        apiPollWakeLock.wait(sleepMs);
+                    }
+                    apiPollWakeRequested = false;
+                }
             } catch (InterruptedException ignored) {
                 break;
             } catch (Throwable ignored) {
@@ -2179,6 +2569,44 @@ public final class GatewayService extends Service {
             connectionStatus = host + ":" + port;
             notifyUi();
 
+            // H-1: When both bearerToken and pinned core_id exist, verify Core identity via
+            // unauthenticated /api/v0/auth BEFORE connecting TCP :8932 and sending hello.auth_token.
+            String authToken = CoreApiClient.sanitizeBearerToken(config.getBearerToken());
+            String expectedCoreId = config.getActiveCoreId();
+            if (!authToken.isEmpty() && !expectedCoreId.isEmpty()) {
+                boolean identityOk = CoreApiClient.probeCoreHttp(host, config.getWebPort(), expectedCoreId, 1500);
+                if (!identityOk) {
+                    consecutiveFailures++;
+                    connectionStatus = "Offline (" + host + ")";
+                    appendLog("SEC", "Refused :8932 handshake on " + host
+                            + " — expected core_id=" + expectedCoreId + " not verified");
+                    updateNotification("Offline · " + host);
+                    syncHardwareAndMedia();
+                    notifyUi();
+                    if (consecutiveFailures >= 1) {
+                        tryProfileFailover();
+                        String afterHost = config.getCoreHost();
+                        if (afterHost != null && !afterHost.isEmpty() && !afterHost.equalsIgnoreCase(host)) {
+                            consecutiveFailures = 0;
+                            continue;
+                        }
+                    }
+                    if (serviceRunning) {
+                        if (intentionalReconnect.getAndSet(false)) {
+                            Thread.interrupted();
+                            continue;
+                        }
+                        long backoffMs = Math.min(8000L, 1500L + (long) consecutiveFailures * 1000L);
+                        try {
+                            Thread.sleep(backoffMs);
+                        } catch (InterruptedException ignored) {
+                            Thread.interrupted();
+                        }
+                    }
+                    continue;
+                }
+            }
+
             boolean skipBackoff = false;
             final boolean[] rejectedUnauthorized = new boolean[]{false};
             try (Socket socket = new Socket()) {
@@ -2196,8 +2624,8 @@ public final class GatewayService extends Service {
 
                 final BufferedWriter writer = new BufferedWriter(
                         new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
-                final BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8), 65536);
+                final CoreApiClient.BoundedLineReader reader = new CoreApiClient.BoundedLineReader(
+                        new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
 
                 final TwoTierOutboundTransport txTransport = new TwoTierOutboundTransport(socket, writer);
                 activeTxTransport = txTransport;
@@ -2363,7 +2791,8 @@ public final class GatewayService extends Service {
                                 if ("audio_chunk".equals(frameType) || "near_end_presence".equals(frameType) || "play_chunk".equals(frameType)) {
                                     return;
                                 }
-                                String summary = rawJson.length() > 140 ? rawJson.substring(0, 140) + "..." : rawJson;
+                                String safeJson = NorthboundSession.redactSensitiveFrameJson(rawJson);
+                                String summary = safeJson.length() > 140 ? safeJson.substring(0, 140) + "..." : safeJson;
                                 appendLog(direction, frameType + " " + summary);
                             }
                         });
@@ -2381,7 +2810,7 @@ public final class GatewayService extends Service {
                                 session.getKwsThreshold(), session.getKwsScore())) {
                     session.setKwsSensitivity(config.getKwsThreshold(), config.getKwsScore());
                 }
-                session.setAuthToken(config.getBearerToken());
+                session.setAuthToken(authToken);
                 session.setLocalOfflineKwsReady(kwsEngine != null && kwsEngine.isProcessReady());
                 session.attachLocalKwsEngine(kwsEngine);
                 activeSession = session;
@@ -2389,7 +2818,7 @@ public final class GatewayService extends Service {
 
                 while (serviceRunning && !socket.isClosed()) {
                     try {
-                        String line = reader.readLine();
+                        String line = reader.readLine(CoreApiClient.MAX_NORTHBOUND_FRAME_CHARS);
                         if (line == null) {
                             break;
                         }
@@ -2433,6 +2862,11 @@ public final class GatewayService extends Service {
 
                     if (consecutiveFailures >= 1) {
                         tryProfileFailover();
+                        String afterHost = config.getCoreHost();
+                        if (afterHost != null && !afterHost.isEmpty() && !afterHost.equalsIgnoreCase(host)) {
+                            consecutiveFailures = 0;
+                            skipBackoff = true;
+                        }
                     }
                 } else {
                     skipBackoff = true;
@@ -2485,6 +2919,7 @@ public final class GatewayService extends Service {
         if (l != null) {
             l.onTelemetryUpdated();
         }
+        pushFloatingPetTelemetry();
     }
 
     private void startInForeground() {
@@ -2537,17 +2972,23 @@ public final class GatewayService extends Service {
         }
     }
 
+    public void refreshNotificationLanguage() {
+        updateNotification(lastNotificationStatusText);
+    }
+
     private void updateNotification(String statusText) {
+        lastNotificationStatusText = statusText != null ? statusText : lastNotificationStatusText;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null) {
             try {
-                nm.notify(NOTIFICATION_ID, buildNotification(statusText));
+                nm.notify(NOTIFICATION_ID, buildNotification(lastNotificationStatusText));
             } catch (Throwable ignored) {
             }
         }
     }
 
     private Notification buildNotification(String statusText) {
+        lastNotificationStatusText = statusText != null ? statusText : lastNotificationStatusText;
         Intent launchIntent = new Intent(this, MainActivity.class);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -2559,10 +3000,21 @@ public final class GatewayService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
         builder.setContentTitle("Home Mate")
-                .setContentText(statusText)
+                .setContentText(lastNotificationStatusText)
                 .setSmallIcon(R.drawable.ic_stat_home_mate)
                 .setContentIntent(contentIntent)
                 .setOngoing(true);
+
+        if (floatingPetDismissedViaOverlay && shouldAllowFloatingPetByDevice()) {
+            Intent summonIntent = new Intent(this, GatewayService.class);
+            summonIntent.setAction(ACTION_SUMMON_FLOATING_PET);
+            PendingIntent summonPi = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    ? PendingIntent.getForegroundService(this, 8933, summonIntent, flags)
+                    : PendingIntent.getService(this, 8933, summonIntent, flags);
+            String summonLabel = I18n.t(config != null ? config.getLanguage() : I18n.LANG_ZH, "pet_notif_summon");
+            builder.addAction(R.drawable.ic_stat_home_mate, summonLabel, summonPi);
+        }
+
         if (mediaSessionController != null && mediaSessionController.getSessionToken() != null
                 && (audioEngine != null && audioEngine.hasActiveMediaPlayback())) {
             builder.setStyle(new Notification.MediaStyle()

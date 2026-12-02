@@ -131,6 +131,12 @@ public final class MiniJson {
                 case '\t':
                     sb.append("\\t");
                     break;
+                case '\u2028':
+                    sb.append("\\u2028");
+                    break;
+                case '\u2029':
+                    sb.append("\\u2029");
+                    break;
                 default:
                     if (c < 0x20) {
                         sb.append(String.format("\\u%04x", (int) c));
