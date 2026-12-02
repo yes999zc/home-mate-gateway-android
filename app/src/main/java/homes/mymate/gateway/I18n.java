@@ -136,11 +136,11 @@ public final class I18n {
         put("rooms_mode_title", "当前终端交互模式", "Interaction Mode");
         put("mode_duplex", "对话双工模式", "Duplex Mode");
         put("mode_half", "半双工 (日常)", "Half Duplex");
-        put("mode_full", "全双工 (开发中)", "Full Duplex (In Dev)");
-        put("mode_full_dev_hint", "全双工仍在开发中，日常推荐使用半双工", "Full-duplex is in development; Half-Duplex is recommended daily");
-        put("mode_full_dev_confirm_title", "全双工模式开发中", "Full-Duplex In Development");
-        put("mode_full_dev_confirm_msg", "全双工随时打断功能仍在持续开发中，可能出现回声或误打断。日常使用推荐保持「半双工」。确定要体验全双工吗？", "Full-duplex interruption is still in active development and may experience echo or false triggers. Half-Duplex is recommended for daily use. Try it anyway?");
-        put("mode_full_dev_confirm_ok", "继续体验", "Try Anyway");
+        put("mode_full", "全双工 · 实时聊天", "Full Duplex · S2S");
+        put("mode_full_dev_hint", "按需开启全双工 S2S 实时语音聊天（需在 Core 配置实时语音服务）；日常推荐半双工", "On-demand Full-Duplex S2S chat (requires Realtime S2S configured on Core); Half-Duplex is the daily default");
+        put("mode_full_dev_confirm_title", "开启全双工实时聊天", "Enable Full-Duplex S2S Chat");
+        put("mode_full_dev_confirm_msg", "将进入按需全双工 S2S 实时语音聊天（支持播中随时打断与硬件回声门控，需 Core 已配置实时语音服务；随时说「退下吧」可回到半双工）。确定开启吗？", "Switch to on-demand Full-Duplex S2S realtime voice chat (supports mid-playback barge-in with hardware AEC echo gate; requires Realtime S2S configured on Core; say 'retreat' anytime to return to Half-Duplex). Continue?");
+        put("mode_full_dev_confirm_ok", "开启全双工", "Enable Full Duplex");
         put("mode_barge_in", "播放中语音打断", "Barge-In During Playback");
         put("mode_wake_ack", "唤醒应答提示音", "Wake Ack Tone");
         put("mode_wake_arb", "多房间唤醒仲裁", "Multi-Room Arbitration");

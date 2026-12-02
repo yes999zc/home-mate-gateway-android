@@ -586,9 +586,15 @@ public final class GatewayService extends Service {
                 final AcousticGuard.BargeInFact bargeFact = acousticGuard.pushCaptureBlockAndCheckBargeIn(
                         pcm16leBytes, rmsDbfs, noiseFloorDbfs, acousticBargeInAllowed, aecRefLocked, nowMs);
 
+                Boolean echoGated = "full".equalsIgnoreCase(activeDuplex)
+                        ? Boolean.valueOf(acousticGuard.evaluateDuplexEchoGate(
+                                rmsDbfs, noiseFloorDbfs, anyPlayback, aecRefLocked, nowMs))
+                        : null;
+
                 if (session != null && connected && session.isHelloAckReceived()) {
                     try {
-                        if (session.sendAudioChunkWithGate(pcm16leBytes, rmsDbfs, noiseFloorDbfs, bargeInUplinkAllowed, nowMs)) {
+                        if (session.sendAudioChunkWithGate(
+                                pcm16leBytes, rmsDbfs, noiseFloorDbfs, bargeInUplinkAllowed, nowMs, echoGated)) {
                             blocksSent++;
                         }
                         if (bargeFact != null) {

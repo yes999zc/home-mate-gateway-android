@@ -57,7 +57,8 @@ public final class NorthboundSessionTest {
         testWave5UplinkGateSerializationActiveStatesEchoHealthAndFocusLoss();
         testV239SpeakingToListeningFlushesRecentPrerollMonotonically();
         testV2316CrossCoreKwsDriftInvalidatesStaleConfigStateAndReconciles();
-        System.out.println("PASS: All 14 NorthboundSessionTest suites passed.");
+        testV2320DuplexEchoGateAndAudioChunkWireField();
+        System.out.println("PASS: All 15 NorthboundSessionTest suites passed.");
     }
 
     private static void testMiniJsonRoundTrip() {
@@ -1239,6 +1240,73 @@ public final class NorthboundSessionTest {
             }
             workDir.delete();
         }
+    }
+
+    private static void testV2320DuplexEchoGateAndAudioChunkWireField() throws Exception {
+        // 1. AcousticGuard duplex echo gate: idle open, playback gated + 320 ms tail,
+        //    unlocked fail-closed, double-talk breakthrough + 640 ms hangover.
+        AcousticGuard g = new AcousticGuard();
+        byte[] loudRef = makeSinePcm(1280, 400.0, 12000);
+        long t = 10_000L;
+        assertTrue(!g.evaluateDuplexEchoGate(-55.0, -60.0, false, true, t), "idle must stay open");
+
+        g.onPlaybackReferenceChunk(loudRef, 1.0, t + 80L);
+        assertTrue(g.evaluateDuplexEchoGate(-20.0, -60.0, true, false, t + 80L),
+                "unlocked active playback must fail closed");
+        assertTrue(g.evaluateDuplexEchoGate(-35.0, -60.0, true, true, t + 160L),
+                "pure echo inside onset guard must stay gated");
+        g.onPlaybackReferenceChunk(loudRef, 1.0, t + 400L);
+        assertTrue(g.evaluateDuplexEchoGate(-35.0, -60.0, true, true, t + 400L),
+                "pure echo after onset guard must stay gated");
+
+        // Double-talk (2 consecutive blocks >= ref-18 dB and >= -38 dBFS) opens with 640 ms hangover.
+        g.onPlaybackReferenceChunk(loudRef, 1.0, t + 480L);
+        assertTrue(g.evaluateDuplexEchoGate(-14.0, -60.0, true, true, t + 480L),
+                "1st double-talk block still confirming");
+        g.onPlaybackReferenceChunk(loudRef, 1.0, t + 560L);
+        assertTrue(!g.evaluateDuplexEchoGate(-14.0, -60.0, true, true, t + 560L),
+                "2nd double-talk block must open gate");
+        assertTrue(!g.evaluateDuplexEchoGate(-45.0, -60.0, true, true, t + 900L),
+                "hangover must stay open across brief syllable gap");
+
+        // Playback stops -> tail holds 320 ms after hangover expires.
+        g.onPlaybackStopped();
+        assertTrue(g.evaluateDuplexEchoGate(-55.0, -60.0, false, true, t + 1400L),
+                "tail must hold immediately after playback ends");
+        assertTrue(!g.evaluateDuplexEchoGate(-55.0, -60.0, false, true, t + 1800L),
+                "gate must reopen after 320 ms tail");
+
+        // AudioTrack drain tail (>300 ms since last ref write while playbackActive stays true)
+        // must still allow arm's-length user speech (-30 dBFS) to break through.
+        g.onPlaybackReferenceChunk(loudRef, 1.0, t + 2000L);
+        assertTrue(g.evaluateDuplexEchoGate(-45.0, -60.0, true, true, t + 2080L),
+                "onset echo during drain test must stay gated");
+        assertTrue(g.evaluateDuplexEchoGate(-30.0, -55.0, true, true, t + 2500L),
+                "1st drain-tail speech block confirms");
+        assertTrue(!g.evaluateDuplexEchoGate(-30.0, -55.0, true, true, t + 2580L),
+                "2nd drain-tail speech block must open even when refFresh expired");
+        g.onPlaybackStopped();
+
+        // 2. Wire field: omitted when null, present when Boolean provided.
+        MockTransport transport = new MockTransport();
+        NorthboundSession session = new NorthboundSession(
+                "android-test",
+                "TestPhone",
+                "2.3.20",
+                transport,
+                new NorthboundSession.BaseListener());
+        session.handleIncomingLine("{\"type\":\"hello_ack\",\"protocol\":2,\"min_protocol\":0,\"supported_versions\":[0,2],\"core_version\":\"0.3.6\",\"generation\":1}");
+        session.handleIncomingLine("{\"type\":\"mic_session\",\"device\":\"android-test\",\"action\":\"start\",\"mode\":\"continuous\"}");
+        byte[] pcm = makeSinePcm(320, 500.0, 2000);
+        session.sendAudioChunkAndPresence(pcm, -30.0, -55.0, null);
+        Map<String, Object> fNull = transport.findLastByType("audio_chunk");
+        assertNotNull(fNull, "audio_chunk with null echoGated");
+        assertTrue(!fNull.containsKey("echo_gated"), "null echo_gated must be omitted on wire");
+
+        session.sendAudioChunkAndPresence(pcm, -30.0, -55.0, Boolean.TRUE);
+        Map<String, Object> fTrue = transport.findLastByType("audio_chunk");
+        assertNotNull(fTrue, "audio_chunk with echo_gated=true");
+        assertEquals(Boolean.TRUE, fTrue.get("echo_gated"));
     }
 
     private static byte[] makeSinePcm(int samples, double freqHz, int amplitude) {

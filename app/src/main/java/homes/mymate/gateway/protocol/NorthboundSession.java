@@ -836,6 +836,17 @@ public final class NorthboundSession {
             double noiseFloorDbfs,
             boolean allowBargeInPlayback,
             long nowWallMs) throws IOException {
+        return sendAudioChunkWithGate(
+                pcm16leBytes, rmsDbfs, noiseFloorDbfs, allowBargeInPlayback, nowWallMs, null);
+    }
+
+    public boolean sendAudioChunkWithGate(
+            byte[] pcm16leBytes,
+            double rmsDbfs,
+            double noiseFloorDbfs,
+            boolean allowBargeInPlayback,
+            long nowWallMs,
+            Boolean echoGated) throws IOException {
         if (pcm16leBytes == null || pcm16leBytes.length == 0 || muted || !micCapturing) {
             return false;
         }
@@ -848,7 +859,7 @@ public final class NorthboundSession {
                 return false;
             }
         }
-        sendAudioChunkAndPresence(pcm16leBytes, rmsDbfs, noiseFloorDbfs);
+        sendAudioChunkAndPresence(pcm16leBytes, rmsDbfs, noiseFloorDbfs, echoGated);
         return true;
     }
 
@@ -2299,6 +2310,14 @@ public final class NorthboundSession {
     }
 
     public void sendAudioChunkAndPresence(byte[] pcm16leBytes, double rmsDbfs, double noiseFloorDbfs) throws IOException {
+        sendAudioChunkAndPresence(pcm16leBytes, rmsDbfs, noiseFloorDbfs, null);
+    }
+
+    public void sendAudioChunkAndPresence(
+            byte[] pcm16leBytes,
+            double rmsDbfs,
+            double noiseFloorDbfs,
+            Boolean echoGated) throws IOException {
         if (pcm16leBytes == null || pcm16leBytes.length == 0 || muted || !micCapturing) {
             return;
         }
@@ -2346,6 +2365,9 @@ public final class NorthboundSession {
         chunkFrame.put("sample_rate", Integer.valueOf(16000));
         chunkFrame.put("channels", Integer.valueOf(1));
         chunkFrame.put("layout", "mono");
+        if (echoGated != null) {
+            chunkFrame.put("echo_gated", echoGated);
+        }
         sendFrame(chunkFrame);
 
         if (emitPresence) {

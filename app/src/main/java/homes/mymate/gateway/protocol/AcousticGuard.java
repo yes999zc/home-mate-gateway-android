@@ -53,6 +53,17 @@ public final class AcousticGuard {
     private volatile long lastRefUpdatedMs = 0L;
     private int consecutiveBargeInFrames = 0;
     private long lastBargeInTriggeredMs = 0L;
+    // Full-duplex S2S uplink echo gate state (mirrors Dot2 DuplexEchoGate).
+    private boolean duplexRefActive = false;
+    private long duplexRefStartedMs = 0L;
+    private long duplexTailUntilMs = 0L;
+    private int duplexDtRun = 0;
+    private long duplexDtHangoverUntilMs = 0L;
+
+    public static final long DUPLEX_ONSET_GUARD_MS = 240L;
+    public static final long DUPLEX_TAIL_MS = 320L;
+    public static final long DUPLEX_DT_HANGOVER_MS = 640L;
+    public static final int DUPLEX_DT_CONFIRM_BLOCKS = 2;
 
     public synchronized void reset() {
         Arrays.fill(prerollRing, (byte) 0);
@@ -62,6 +73,11 @@ public final class AcousticGuard {
         lastRefDbfs = -96.0;
         lastRefUpdatedMs = 0L;
         consecutiveBargeInFrames = 0;
+        duplexRefActive = false;
+        duplexRefStartedMs = 0L;
+        duplexTailUntilMs = 0L;
+        duplexDtRun = 0;
+        duplexDtHangoverUntilMs = 0L;
     }
 
     /**
@@ -167,6 +183,74 @@ public final class AcousticGuard {
         }
         double residualDb = micRmsDbfs - this.lastRefDbfs;
         return this.lastRefDbfs > -35.0 && residualDb < -15.0;
+    }
+
+    /**
+     * Evaluate the per-block full-duplex S2S uplink echo gate.
+     *
+     * Returns {@code true} when residual speaker echo should be gated to silence upstream
+     * (active playback or 320 ms post-play tail without confirmed near-end double-talk,
+     * or fail-closed when playback is active and AEC reference is not locked).
+     * Returns {@code false} when idle (tail expired) or when near-end double-talk breaks through.
+     */
+    public synchronized boolean evaluateDuplexEchoGate(
+            double micRmsDbfs,
+            double noiseFloorDbfs,
+            boolean anyPlayback,
+            boolean aecReferenceLocked,
+            long nowMs) {
+        boolean refFresh = (this.lastRefUpdatedMs > 0L)
+                && (nowMs - this.lastRefUpdatedMs) <= 300L
+                && this.lastRefDbfs > -50.0;
+        boolean refActive = anyPlayback && (!aecReferenceLocked || refFresh || this.playbackActive);
+
+        if (!this.duplexRefActive && refActive) {
+            this.duplexRefStartedMs = nowMs;
+            this.duplexDtRun = 0;
+            this.duplexDtHangoverUntilMs = 0L;
+            this.duplexTailUntilMs = 0L;
+        } else if (this.duplexRefActive && !refActive) {
+            this.duplexTailUntilMs = nowMs + DUPLEX_TAIL_MS;
+            this.duplexDtRun = 0;
+        }
+        this.duplexRefActive = refActive;
+
+        if (refActive) {
+            if (!aecReferenceLocked) {
+                this.duplexDtRun = 0;
+                this.duplexDtHangoverUntilMs = 0L;
+                return true;
+            }
+            boolean pastOnset = (nowMs - this.duplexRefStartedMs) >= DUPLEX_ONSET_GUARD_MS;
+            double refDb = refFresh ? this.lastRefDbfs : -50.0;
+            double residualDb = micRmsDbfs - refDb;
+            double snrDb = micRmsDbfs - noiseFloorDbfs;
+            // On Android with active hardware/software AEC (`aecReferenceLocked`),
+            // residual echo is already suppressed while natural arm's-length speech
+            // sits around -36..-24 dBFS. Do not lock out speech when `refFresh`
+            // expires during final AudioTrack drain (`playbackActive` still true).
+            boolean nearEndSpeech = pastOnset
+                    && snrDb >= 10.0
+                    && micRmsDbfs >= -38.0
+                    && (!refFresh || residualDb >= -18.0);
+            if (nearEndSpeech) {
+                this.duplexDtRun++;
+                if (this.duplexDtRun >= DUPLEX_DT_CONFIRM_BLOCKS) {
+                    this.duplexDtHangoverUntilMs = nowMs + DUPLEX_DT_HANGOVER_MS;
+                    return false;
+                }
+            } else {
+                this.duplexDtRun = 0;
+            }
+            return nowMs >= this.duplexDtHangoverUntilMs;
+        }
+
+        if (nowMs < this.duplexTailUntilMs) {
+            return nowMs >= this.duplexDtHangoverUntilMs;
+        }
+        this.duplexDtRun = 0;
+        this.duplexDtHangoverUntilMs = 0L;
+        return false;
     }
 
     public synchronized byte[] snapshotPreroll() {
