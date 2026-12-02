@@ -51,7 +51,7 @@ public final class LocalKwsEngine {
             "退下", "退下吧", "退一下吧", "停止播放");
 
     public static final String DEFAULT_KEYWORDS_TXT =
-            "n ǐ h ǎo g āo d á @你好高达\n"
+            "n ǐ h ǎo x iǎo r uì @你好小瑞\n"
             + "z àn t íng b ō f àng @暂停播放\n"
             + "j ì x ù b ō f àng @继续播放\n"
             + "x ià y ì sh ǒu @下一首\n"

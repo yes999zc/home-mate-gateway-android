@@ -1696,7 +1696,7 @@ public final class GatewayService extends Service {
 
     /**
      * Resolve a wake keyword guaranteed to match the active Core's reflex table
-     * (preferring "你好小智" when present, else first configured wake word, else "你好小智").
+     * (preferring "你好小瑞" when present, else first configured wake word, else "你好小瑞").
      */
     public String resolvePreferredWakeKeyword() {
         List<String> candidates = new java.util.ArrayList<String>();
@@ -1710,15 +1710,15 @@ public final class GatewayService extends Service {
                 candidates.addAll(s.getWakeKeywordsSnapshot());
             }
         }
-        if (candidates.contains("你好小智")) {
-            return "你好小智";
+        if (candidates.contains("你好小瑞")) {
+            return "你好小瑞";
         }
         for (String c : candidates) {
             if (c != null && !c.trim().isEmpty()) {
                 return c.trim();
             }
         }
-        return "你好小智";
+        return "你好小瑞";
     }
 
     /**

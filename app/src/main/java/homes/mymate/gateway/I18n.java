@@ -59,7 +59,7 @@ public final class I18n {
         put("history_empty", "暂无对话记录", "No messages yet");
         put("history_subtitle_fmt", "%s · %d 条记录", "%s · %d messages");
         put("history_refreshing", "%s · 正在刷新...", "%s · Refreshing...");
-        put("history_empty_sub", "说「你好高达」唤醒，或在首页输入指令即可开始对话", "Say \"Hey Mate\" / \"Ni Hao Gao Da\" or type a message on the Voice tab to start");
+        put("history_empty_sub", "说「你好小瑞」唤醒，或在首页输入指令即可开始对话", "Say \"Hey Mate\" / \"Ni Hao Xiao Rui\" or type a message on the Voice tab to start");
         put("history_refresh", "刷新", "Refresh");
         put("history_earlier_session", "更早对话", "Earlier conversation");
         put("history_current_session", "当前对话", "Current conversation");
@@ -69,7 +69,7 @@ public final class I18n {
         put("history_clear_btn", "清空", "Clear");
         put("history_cleared", "已清空对话记录", "Conversation history cleared");
         put("history_clear_failed", "清空对话失败", "Failed to clear conversation");
-        put("dialogue_ticker_hint", "说“你好高达”开始对话", "Say \"Hey Mate\" or tap to begin");
+        put("dialogue_ticker_hint", "说“你好小瑞”开始对话", "Say \"Hey Mate\" or tap to begin");
         put("dialogue_tap_more", "查看全部", "History");
 
         // Voice stage
@@ -93,7 +93,7 @@ public final class I18n {
         put("quick_pause_cmd", "暂停播放", "Pause playback");
         put("quick_joke", "讲个笑话", "Tell a Joke");
         put("quick_joke_cmd", "讲个笑话", "Tell me a short joke");
-        put("transcript_empty", "说出 “你好高达” 或轻触上方星云球开始对话", "Say \"Hey Mate\" / \"Ni Hao Gao Da\" or tap the particle orb to begin");
+        put("transcript_empty", "说出 “你好小瑞” 或轻触上方星云球开始对话", "Say \"Hey Mate\" / \"Ni Hao Xiao Rui\" or tap the particle orb to begin");
         put("role_user", "我", "You");
         put("role_assistant", "Home Mate", "Home Mate");
 

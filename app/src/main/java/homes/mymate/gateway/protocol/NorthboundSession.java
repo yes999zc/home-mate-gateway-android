@@ -173,7 +173,7 @@ public final class NorthboundSession {
     private volatile boolean mobileKwsGuardEnabled = true;
     private volatile String kwsLoadedHash = "a1b2c3d4e5f60718";
     private volatile String kwsIntentsHash = "f0e1d2c3b4a59687";
-    private final List<String> wakeKeywords = new ArrayList<String>(Arrays.asList("你好小智"));
+    private final List<String> wakeKeywords = new ArrayList<String>(Arrays.asList("你好小瑞"));
     private final List<String> retreatKeywords = new ArrayList<String>(LocalKwsEngine.DEFAULT_RETREAT_WORDS);
 
     // Active playback tracking per task_id & per normalized channel ("voice" | "media")
@@ -2896,7 +2896,7 @@ public final class NorthboundSession {
             }
 
             if (triggerWake) {
-                session.sendWake("你好小智", 3.15, "kws");
+                session.sendWake("你好小瑞", 3.15, "kws");
             }
 
             long holdUntil = System.currentTimeMillis() + holdAliveMs;
