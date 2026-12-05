@@ -6,7 +6,7 @@
   <p>
     <a href="README.md">English</a> ·
     <a href="README.zh-CN.md"><strong>简体中文</strong></a> ·
-    <a href="https://mymate.homes">官方网站 (mymate.homes)</a>
+    <a href="https://harness.fan">官方网站 (harness.fan)</a>
   </p>
   <p>
     <img src="https://img.shields.io/badge/Release-v2.5.0_(小瑞像素桌宠)-E5A952?style=flat-square" alt="Release v2.5.0" />
@@ -183,5 +183,5 @@
 与 [`yes999zc/home-mate`](https://github.com/yes999zc/home-mate) 保持统一双许可模型：
 - **开源使用**：**GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**（[`LICENSE`](LICENSE)）。
 - **北向 v2 协议例外**：**Apache License 2.0**（[`LICENSE-PROTOCOL-APACHE-2.0`](LICENSE-PROTOCOL-APACHE-2.0)，详见 [`LICENSING.md`](LICENSING.md)）。
-- **商业授权 / OEM 预装**：请联系 `zhangcong1985@gmail.com` / `yes999zc@163.com`（官网：[https://mymate.homes](https://mymate.homes)）。
+- **商业授权 / OEM 预装**：请联系 `zhangcong1985@gmail.com` / `yes999zc@163.com`（官网：[https://harness.fan](https://harness.fan)）。
 - 第三方开源组件与模型致谢见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

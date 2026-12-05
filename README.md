@@ -6,7 +6,7 @@
   <p>
     <a href="README.md"><strong>English</strong></a> ·
     <a href="README.zh-CN.md">简体中文</a> ·
-    <a href="https://mymate.homes">Official Website (mymate.homes)</a>
+    <a href="https://harness.fan">Official Website (harness.fan)</a>
   </p>
   <p>
     <img src="https://img.shields.io/badge/Release-v2.5.0_(Xiao_Rui_Pet)-E5A952?style=flat-square" alt="Release v2.5.0" />
@@ -183,5 +183,5 @@ Help me test and build the Home Mate Android Universal Gateway APKs locally in `
 Aligned with [`yes999zc/home-mate`](https://github.com/yes999zc/home-mate):
 - **Open Source**: **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** ([`LICENSE`](LICENSE)).
 - **Northbound v2 Protocol Exception**: **Apache License 2.0** ([`LICENSE-PROTOCOL-APACHE-2.0`](LICENSE-PROTOCOL-APACHE-2.0); see [`LICENSING.md`](LICENSING.md)).
-- **Commercial / OEM Licensing**: Contact `zhangcong1985@gmail.com` / `yes999zc@163.com` ([https://mymate.homes](https://mymate.homes)).
+- **Commercial / OEM Licensing**: Contact `zhangcong1985@gmail.com` / `yes999zc@163.com` ([https://harness.fan](https://harness.fan)).
 - Third-party notices: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
