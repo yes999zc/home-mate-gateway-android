@@ -44,6 +44,13 @@ public final class KwsAssetInstaller {
             "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx"
     };
 
+    /**
+     * Gateway Silero VAD model (issue {@code #40}), OPTIONAL: slim APKs without it keep the
+     * energy VAD (the sha256 gate at load time refuses anything but the pinned file anyway, so
+     * the installer only needs the atomic-copy + length discipline, never a hard presence).
+     */
+    public static final String VAD_MODEL_FILE = "silero_vad.onnx";
+
     private static final String[][] LEGACY_SIDECAR_SYMLINKS = new String[][]{
             {"libhm_ld_linux.so", "ld-linux-aarch64.so.1"},
             {"libhm_kws_driver.so", "hm-kws"},
@@ -111,6 +118,8 @@ public final class KwsAssetInstaller {
         }
         modelEd.apply();
 
+        copyVadModelIfPresent(am, modelDir, prefs, apkUpgraded);
+
         syncDefaultKeywordsFile(context, new File(kwsDir, "kw.txt"), engine);
 
         String nativeDirPath = context.getApplicationInfo().nativeLibraryDir;
@@ -133,6 +142,31 @@ public final class KwsAssetInstaller {
         }
 
         return kwsDir;
+    }
+
+    /**
+     * Copies the optional {@code silero_vad.onnx} asset with the same atomic copy + length
+     * discipline as the KWS models. Missing asset (slim APK): silently skipped — the loader's
+     * sha256 gate decides usability, never the installer.
+     */
+    private static void copyVadModelIfPresent(
+            AssetManager am, File modelDir, SharedPreferences prefs, boolean apkUpgraded) {
+        String assetPath = "kws/model/" + VAD_MODEL_FILE;
+        long expectedLen = getAssetLength(am, assetPath);
+        if (expectedLen <= 0L) {
+            return;
+        }
+        File target = new File(modelDir, VAD_MODEL_FILE);
+        long savedLen = prefs.getLong(KEY_MODEL_LEN_PREFIX + VAD_MODEL_FILE, -1L);
+        boolean lengthMatches = target.exists() && target.length() == expectedLen
+                && (savedLen <= 0L || target.length() == savedLen);
+        if (!apkUpgraded && lengthMatches) {
+            return;
+        }
+        long copied = copyAssetAtomically(am, assetPath, target, expectedLen);
+        if (copied > 0L) {
+            prefs.edit().putLong(KEY_MODEL_LEN_PREFIX + VAD_MODEL_FILE, copied).apply();
+        }
     }
 
     private static void syncDefaultKeywordsFile(Context context, File kwFile, LocalKwsEngine engine) {

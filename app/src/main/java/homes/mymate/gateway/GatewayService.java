@@ -51,9 +51,12 @@ import homes.mymate.gateway.protocol.BoundedTwoTierQueue;
 import homes.mymate.gateway.protocol.CoreApiClient;
 import homes.mymate.gateway.protocol.CoreDiscovery;
 import homes.mymate.gateway.protocol.DeviceRoutingPolicy;
+import homes.mymate.gateway.protocol.KeywordHitHandler;
 import homes.mymate.gateway.protocol.LocalKwsEngine;
+import homes.mymate.gateway.protocol.LocalVadEngine;
 import homes.mymate.gateway.protocol.MiniJson;
 import homes.mymate.gateway.protocol.NorthboundSession;
+import homes.mymate.gateway.protocol.RetreatGuard;
 import homes.mymate.gateway.protocol.TranscriptStateStore;
 
 /**
@@ -224,7 +227,198 @@ public final class GatewayService extends Service {
     private AudioEngine audioEngine;
     private LocalKwsEngine kwsEngine;
     private final AcousticGuard acousticGuard = new AcousticGuard();
+    /**
+     * Retreat self-hear evidence ring (issue {@code #40}): per-block mic/reference levels over
+     * the phrase window, fed on the capture thread, read when the spotter fires. Before this the
+     * gateway flushed every retreat unconditionally and reported {@code self_heard=false}.
+     */
+    private final RetreatGuard retreatGuard = new RetreatGuard();
+    /** Gateway-side Silero VAD ({@code vad_speech}); null decisions until the model is published. */
+    private LocalVadEngine vadEngine;
+    /** Set once the pinned VAD model is verified and the engine published (Hello capability). */
+    private volatile boolean gatewayVadReady = false;
     private HardwareAdapter hardwareAdapter;
+    /**
+     * Per-class keyword hit executor (issue {@code #40}). The decision is computed pure
+     * ({@link KeywordHitHandler#decide}); these are the side effects it may request.
+     */
+    private final KeywordHitHandler.Host keywordHitHost = new KeywordHitHandler.Host() {
+        @Override
+        public boolean connected() {
+            return GatewayService.this.connected;
+        }
+
+        @Override
+        public String localState() {
+            return assistantState;
+        }
+
+        @Override
+        public boolean isActiveState(String state) {
+            if (state == null) {
+                return false;
+            }
+            String s = state.toLowerCase(Locale.US);
+            if ("wake".equals(s) || "listening".equals(s) || "hearing".equals(s) || "thinking".equals(s)) {
+                return true;
+            }
+            NorthboundSession session = activeSession;
+            return "speaking".equals(s) && session != null && "full".equalsIgnoreCase(session.getDuplexMode());
+        }
+
+        @Override
+        public void beginVoiceTurnHint() {
+            assistantState = "listening";
+            if (hardwareAdapter != null) {
+                hardwareAdapter.onVoiceTurnStarted();
+            }
+            syncHardwareAndMedia();
+            notifyUi();
+        }
+
+        @Override
+        public void sendKeywordFact(
+                final LocalKwsEngine.KwsEvent hit,
+                final double rmsDbfs,
+                final boolean selfHeard,
+                final String wireClass,
+                final boolean withPrerollFlush) {
+            final long now = System.currentTimeMillis();
+            sendAsync(new Runnable() {
+                @Override
+                public void run() {
+                    NorthboundSession s = activeSession;
+                    if (s != null && connected) {
+                        TwoTierOutboundTransport tx = activeTxTransport;
+                        if (withPrerollFlush && tx != null) {
+                            tx.beginOrderedBurst();
+                        }
+                        try {
+                            if (withPrerollFlush) {
+                                // Atomically flush full wake-word preroll PCM BEFORE keyword and
+                                // reopen live capture ONLY after both are queued (zero seq inversion).
+                                s.flushPrerollAndSendKwsKeywordFact(now, hit, rmsDbfs, selfHeard, wireClass);
+                            } else {
+                                s.sendKwsKeywordFact(hit, rmsDbfs, selfHeard, wireClass);
+                            }
+                        } catch (IOException ignored) {
+                        } finally {
+                            if (withPrerollFlush && tx != null) {
+                                tx.endOrderedBurst();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        @Override
+        public void retreatLocalExit(
+                final LocalKwsEngine.KwsEvent hit,
+                final double rmsDbfs,
+                final boolean selfHeard,
+                final String wireClass) {
+            final long t0 = System.currentTimeMillis();
+            final List<String> flushed = audioEngine.stopAndFlush();
+            final long latencyMs = Math.max(1L, System.currentTimeMillis() - t0);
+            acousticGuard.onPlaybackStopped();
+            if (hardwareAdapter != null) {
+                hardwareAdapter.onPlaybackStopped();
+                hardwareAdapter.onRetreatTriggered();
+            }
+            assistantState = "idle";
+            syncHardwareAndMedia();
+            notifyUi();
+            sendAsync(new Runnable() {
+                @Override
+                public void run() {
+                    NorthboundSession s = activeSession;
+                    if (s != null && connected) {
+                        try {
+                            s.sendRetreatFull(hit.keyword, latencyMs, flushed, hit.fedMs, hit.lagMs,
+                                    rmsDbfs, selfHeard, wireClass, null);
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            });
+        }
+
+        @Override
+        public void retreatFactOnly(
+                final LocalKwsEngine.KwsEvent hit,
+                final double rmsDbfs,
+                final boolean selfHeard,
+                final String wireClass) {
+            // The guard vetoed the local exit (our own voice output was live and no near-end
+            // speech proved itself): forward the fact with the TRUE self_heard and, when our own
+            // answer was playing over the keyword window, the playback overlap that lets Core's
+            // self_heard_retreat_overlap veto suppress the session exit. Nothing is flushed.
+            String voiceOverlapId = null;
+            NorthboundSession sNow = activeSession;
+            if (audioEngine.hasActiveVoicePlayback() && sNow != null) {
+                voiceOverlapId = sNow.currentTaskIdFor("voice");
+            }
+            final String overlapId = voiceOverlapId;
+            sendAsync(new Runnable() {
+                @Override
+                public void run() {
+                    NorthboundSession s = activeSession;
+                    if (s != null && connected) {
+                        try {
+                            s.sendRetreatFull(hit.keyword, 0L, null, hit.fedMs, hit.lagMs,
+                                    rmsDbfs, selfHeard, wireClass, overlapId);
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            });
+        }
+
+        @Override
+        public void openTranscriptConfirmWindow(long durationMs) {
+            NorthboundSession s = activeSession;
+            if (s != null) {
+                s.openTranscriptConfirmWindow(durationMs);
+            }
+        }
+
+        @Override
+        public void armWakeConfirmRevert(final String preHitState, long delayMs) {
+            final long framesBefore = assistantStateFrameCount.get();
+            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    // Core never answered (older Core that sends no forced state after an
+                    // ignored keyword): undo the optimistic hint, resuming external playback.
+                    if (GatewayService.this.connected
+                            && assistantStateFrameCount.get() == framesBefore
+                            && "listening".equals(assistantState)) {
+                        revertVoiceTurnHint(preHitState);
+                    }
+                }
+            }, Math.max(0L, delayMs));
+        }
+
+        @Override
+        public void revertVoiceTurnHint(String preHitState) {
+            assistantState = (preHitState != null && !preHitState.isEmpty()) ? preHitState : "idle";
+            if (hardwareAdapter != null) {
+                hardwareAdapter.onVoiceTurnFinished();
+            }
+            syncHardwareAndMedia();
+            notifyUi();
+        }
+
+        @Override
+        public void onHandled(KeywordHitHandler.Decision decision, LocalKwsEngine.KwsEvent hit) {
+            // Diagnostics already logged in onKeywordDetected.
+        }
+    };
+    /** Bumped on every Core assistant_state frame: whether Core ANSWERED a keyword (revert check). */
+    private final java.util.concurrent.atomic.AtomicLong assistantStateFrameCount =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private volatile boolean pendingCoreRoomSync = false;
     private MediaSessionController mediaSessionController;
     private PowerManager.WakeLock wakeLock;
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -444,65 +638,25 @@ public final class GatewayService extends Service {
                         hit.lagMs, aecSnap.formatCompact());
                 appendLog("KWS", kwsDiag);
                 android.util.Log.i("HomeMateGateway", "KWS " + kwsDiag);
-                final boolean aecCancelling = audioEngine.isSoftwareAecEnabled()
-                        || aecSnap.erleDb >= 3.0;
-                final boolean selfHeard = !isRetreatWord
-                        && !aecCancelling
-                        && acousticGuard.isSelfHeardEcho(lastRmsDbfs, now);
-                if (isRetreatWord) {
-                    final long t0 = System.currentTimeMillis();
-                    final List<String> flushed = audioEngine.stopAndFlush();
-                    final long latencyMs = Math.max(1L, System.currentTimeMillis() - t0);
-                    acousticGuard.onPlaybackStopped();
-                    assistantState = "idle";
-                    syncHardwareAndMedia();
-                    notifyUi();
-                    sendAsync(new Runnable() {
-                        @Override
-                        public void run() {
-                            NorthboundSession s = activeSession;
-                            if (s != null && connected) {
-                                try {
-                                    s.sendRetreat(hit.keyword, latencyMs, flushed, hit.fedMs, hit.lagMs, lastRmsDbfs);
-                                } catch (IOException ignored) {
-                                }
-                            }
-                        }
-                    });
-                } else {
-                    final boolean isSuspect = "suspect".equalsIgnoreCase(hit.tier);
-                    if (connected && !isSuspect) {
-                        assistantState = "listening";
-                    }
-                    syncHardwareAndMedia();
-                    notifyUi();
-                    sendAsync(new Runnable() {
-                        @Override
-                        public void run() {
-                            NorthboundSession s = activeSession;
-                            if (s != null && connected) {
-                                TwoTierOutboundTransport tx = activeTxTransport;
-                                if (!isSuspect && tx != null) {
-                                    tx.beginOrderedBurst();
-                                }
-                                try {
-                                    if (!isSuspect) {
-                                        // Atomically flush full wake-word preroll PCM BEFORE keyword and
-                                        // reopen live capture ONLY after both are queued (zero seq inversion).
-                                        s.flushPrerollAndSendKwsKeywordFact(now, hit, lastRmsDbfs, selfHeard);
-                                    } else {
-                                        s.sendKwsKeywordFact(hit, lastRmsDbfs, selfHeard);
-                                    }
-                                } catch (IOException ignored) {
-                                } finally {
-                                    if (!isSuspect && tx != null) {
-                                        tx.endOrderedBurst();
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
+
+                // Per-class keyword handling (issue #40, contract v0.33). 2.5.1 treated every
+                // non-retreat hit as a wake: it set itself "listening", paused the stock
+                // Bluetooth player and flushed the preroll even for a direct command word
+                // Core executes without any state change. KeywordHitHandler decides from the
+                // deployed intents map + the retreat guard's evidence; the Host below only
+                // executes the decision.
+                final boolean voiceLiveAtHit = audioEngine.hasActiveVoicePlayback();
+                final boolean mediaLiveAtHit = audioEngine.hasActiveMediaPlayback();
+                final homes.mymate.gateway.protocol.RetreatGuard.Evidence evidence =
+                        retreatGuard.evaluate(voiceLiveAtHit, mediaLiveAtHit, now);
+                NorthboundSession sAtHit = activeSession;
+                final Map<String, String> intents = sAtHit != null ? sAtHit.getKwsIntents() : null;
+                final boolean echoHealthyAtHit = sAtHit != null
+                        && "healthy".equalsIgnoreCase(sAtHit.currentEchoHealth());
+                final KeywordHitHandler.Decision decision = KeywordHitHandler.decide(
+                        hit, intents, isRetreatWord, connected, echoHealthyAtHit, evidence, lastRmsDbfs);
+                appendLog("KWS", KeywordHitHandler.describe(decision, hit));
+                KeywordHitHandler.apply(decision, hit, keywordHitHost);
             }
 
             @Override
@@ -531,9 +685,17 @@ public final class GatewayService extends Service {
             @Override
             public void prepareWorkspace() {
                 KwsAssetInstaller.prepareKwsWorkspace(GatewayService.this, kwsEngine);
+                // Gateway Silero VAD loads on this same background thread (never capture/UI).
+                // Until published, every block carries no decision and Core falls back to its
+                // own energy endpointing = today's behaviour.
+                initGatewayVadEngine();
             }
         });
         kwsEngine.setSensitivity(config.getKwsThreshold(), config.getKwsScore());
+        // Gateway Silero VAD: engine object exists from boot (decisions null until the model is
+        // published on the KWS preparer thread); mode comes from the explicit switch.
+        vadEngine = new LocalVadEngine();
+        vadEngine.setMode(LocalVadEngine.Mode.fromId(config.getGatewayVadMode(), LocalVadEngine.DEFAULT_MODE));
         kwsEngine.start();
 
         audioEngine = new AudioEngine(this, new AudioEngine.CaptureCallback() {
@@ -606,6 +768,36 @@ public final class GatewayService extends Service {
                         || (audioEngine.isSoftwareAecEnabled() && audioEngine.getSoftwareAecErleDb() > 0.5)
                         || (audioEngine.getKwsPlaybackAecErleDb() > 2.0);
 
+                // Gateway Silero VAD (issue #40): the decision is computed for THIS block BEFORE
+                // the uplink gate, so a block buffered in the preroll ring carries its own
+                // verdict when flushed after a KWS trigger. Default mode TRIGGERED runs the
+                // model only while the uplink is actually wanted (idle CPU unchanged).
+                Boolean vadDecision = null;
+                LocalVadEngine vad = vadEngine;
+                if (vad != null && vad.isReady()) {
+                    boolean inferenceWanted = session == null
+                            || session.isPrerollFlushInProgressForTest()
+                            || session.isUplinkAudioOpen(bargeInUplinkAllowed, nowMs);
+                    vadDecision = vad.processBlock(pcm16leBytes, nowMs, inferenceWanted);
+                }
+
+                // Retreat self-hear evidence ring (issue #40): per-block mic/reference evidence
+                // over the phrase window. `cleanedDb` is a level only when a MEASURED and LOCKED
+                // canceller is active (mirrors the Linux two-veto rule's trust condition).
+                homes.mymate.gateway.protocol.SoftwareAecFilter.AecTelemetry guardSnap =
+                        audioEngine.getActiveAecTelemetry();
+                double cleanedDb = RetreatGuard.isEchoPathMeasuredLocked(guardSnap.delayLocked, guardSnap.erleDb)
+                        ? guardSnap.postAecRmsDbfs
+                        : Double.NaN;
+                retreatGuard.onCaptureBlock(
+                        rmsDbfs,
+                        cleanedDb,
+                        acousticGuard.currentRefDbfs(),
+                        noiseFloorDbfs,
+                        anyPlayback,
+                        acousticGuard.isReferenceFresh(nowMs),
+                        nowMs);
+
                 final AcousticGuard.BargeInFact bargeFact = acousticGuard.pushCaptureBlockAndCheckBargeIn(
                         pcm16leBytes, rmsDbfs, noiseFloorDbfs, acousticBargeInAllowed, aecRefLocked, nowMs);
 
@@ -617,7 +809,7 @@ public final class GatewayService extends Service {
                 if (session != null && connected && session.isHelloAckReceived()) {
                     try {
                         if (session.sendAudioChunkWithGate(
-                                pcm16leBytes, rmsDbfs, noiseFloorDbfs, bargeInUplinkAllowed, nowMs, echoGated)) {
+                                pcm16leBytes, rmsDbfs, noiseFloorDbfs, bargeInUplinkAllowed, nowMs, echoGated, vadDecision)) {
                             blocksSent++;
                         }
                         if (bargeFact != null) {
@@ -654,6 +846,10 @@ public final class GatewayService extends Service {
             @Override
             public void onPlaybackActiveChanged(boolean anyActive) {
                 acousticGuard.setPlaybackActive(anyActive);
+                if (!anyActive && hardwareAdapter != null) {
+                    hardwareAdapter.onPlaybackStopped();
+                }
+                syncHardwareAndMedia();
             }
 
             @Override
@@ -683,7 +879,7 @@ public final class GatewayService extends Service {
             public void onPlaybackFailed(String taskId, String detail) {
                 if (!audioEngine.hasActiveVoicePlayback() && !audioEngine.hasActiveMediaPlayback()) {
                     acousticGuard.onPlaybackStopped();
-                    if ("speaking".equalsIgnoreCase(assistantState)) {
+                    if ("speaking".equalsIgnoreCase(assistantState) || "music".equalsIgnoreCase(assistantState)) {
                         assistantState = "idle";
                     }
                 }
@@ -732,7 +928,76 @@ public final class GatewayService extends Service {
             }
         });
 
-        hardwareAdapter = HardwareAdapter.Factory.createAndAttach(config.isR1HookEnabled());
+        hardwareAdapter = HardwareAdapter.Factory.createAndAttach(
+                this,
+                config.isR1HookEnabled(),
+                new HardwareAdapter.ActionCallback() {
+                    @Override
+                    public void onHardwareInterruptOrWake() {
+                        if (audioEngine.hasActiveAnyPlayback()) {
+                            List<String> flushed = audioEngine.stopAndFlush();
+                            acousticGuard.onPlaybackStopped();
+                            if (hardwareAdapter != null) {
+                                hardwareAdapter.onPlaybackStopped();
+                            }
+                            assistantState = "idle";
+                            syncHardwareAndMedia();
+                            notifyUi();
+                            final List<String> flushedCopy = flushed;
+                            sendAsync(new Runnable() {
+                                @Override
+                                public void run() {
+                                    NorthboundSession s = activeSession;
+                                    if (s != null && connected) {
+                                        try {
+                                            s.sendRetreat("top_button", 1L, flushedCopy, 0L, 0L, lastRmsDbfs);
+                                        } catch (IOException ignored) {
+                                        }
+                                    }
+                                }
+                            });
+                        } else {
+                            triggerManualWake("你好小瑞");
+                        }
+                    }
+
+                    @Override
+                    public void onHardwareAmbientLightToggled(boolean enabled) {
+                        config.setR1AmbientLightEnabled(enabled);
+                        appendLog("R1", "Top button toggled ambient light=" + enabled);
+                        notifyUi();
+                    }
+
+                    @Override
+                    public void onHardwareExternalMediaToggled(boolean enabled) {
+                        config.setR1ExternalStandbyEnabled(enabled);
+                        appendLog("R1", "Top button toggled external media standby=" + enabled);
+                        reportBluetoothStateAsync("button", null, true);
+                        notifyUi();
+                    }
+
+                    @Override
+                    public void onHardwareToggleMicMute() {
+                        toggleMute();
+                    }
+
+                    @Override
+                    public void onHardwareStatusChanged() {
+                        if (btHardwareReportSuppressDepth.get() == 0) {
+                            reportBluetoothStateAsync("hardware", null, false);
+                        }
+                        notifyUi();
+                    }
+                },
+                config.isR1AmbientLightEnabled(),
+                config.isR1AudioReactiveEnabled(),
+                config.isR1StockSoundEffectEnabled(),
+                config.getR1AmbientLuma(),
+                config.getR1AmbientChroma(),
+                config.getR1AmbientColorRgb(),
+                config.getR1EqPresetId(),
+                config.isR1ExternalStandbyEnabled());
+        applyDeviceAcousticAndPlaybackProfile();
 
         audioEngine.setEnergyListener(new AudioEngine.EnergyListener() {
             @Override
@@ -744,6 +1009,10 @@ public final class GatewayService extends Service {
                 FloatingPetController pet = floatingPetController;
                 if (pet != null && pet.isAttached()) {
                     pet.onLiveAudioEnergy(rmsDbfs, bassDbfs, isMusic);
+                }
+                HardwareAdapter hw = hardwareAdapter;
+                if (hw != null && hw.isSpecializedHardwareDetected()) {
+                    hw.onLiveAudioEnergy(rmsDbfs, bassDbfs, isMusic);
                 }
             }
         });
@@ -1206,6 +1475,214 @@ public final class GatewayService extends Service {
     public boolean isR1HardwareDetected() { return hardwareAdapter != null && hardwareAdapter.isSpecializedHardwareDetected(); }
     public String getHardwareAdapterName() { return hardwareAdapter != null ? hardwareAdapter.getAdapterName() : "Generic-Android"; }
 
+    public boolean isR1AmbientLightEnabled() {
+        return hardwareAdapter != null ? hardwareAdapter.isAmbientLightEnabled() : config.isR1AmbientLightEnabled();
+    }
+
+    public void setR1AmbientLightEnabled(boolean enabled) {
+        config.setR1AmbientLightEnabled(enabled);
+        if (hardwareAdapter != null) {
+            hardwareAdapter.setAmbientLightEnabled(enabled);
+        }
+        appendLog("R1", "ambient_light=" + enabled);
+        notifyUi();
+    }
+
+    public boolean isR1AudioReactiveLightEnabled() {
+        return hardwareAdapter != null ? hardwareAdapter.isAudioReactiveLightEnabled() : config.isR1AudioReactiveEnabled();
+    }
+
+    public void setR1AudioReactiveLightEnabled(boolean enabled) {
+        config.setR1AudioReactiveEnabled(enabled);
+        if (hardwareAdapter != null) {
+            hardwareAdapter.setAudioReactiveLightEnabled(enabled);
+        }
+        appendLog("R1", "audio_reactive_light=" + enabled);
+        notifyUi();
+    }
+
+    public boolean isR1StockSoundEffectEnabled() {
+        return hardwareAdapter != null ? hardwareAdapter.isStockSoundEffectEnabled() : config.isR1StockSoundEffectEnabled();
+    }
+
+    public void setR1StockSoundEffectEnabled(boolean enabled) {
+        config.setR1StockSoundEffectEnabled(enabled);
+        if (hardwareAdapter != null) {
+            hardwareAdapter.setStockSoundEffectEnabled(enabled);
+        }
+        appendLog("R1", "stock_sound_effect=" + enabled);
+        notifyUi();
+    }
+
+    public String getR1EqPresetId() {
+        return hardwareAdapter != null ? hardwareAdapter.getEqPresetId() : config.getR1EqPresetId();
+    }
+
+    public void setR1EqPresetId(String presetId) {
+        config.setR1EqPresetId(presetId);
+        if (hardwareAdapter != null) {
+            hardwareAdapter.setEqPresetId(presetId);
+        }
+        appendLog("R1", "eq_preset=" + config.getR1EqPresetId());
+        notifyUi();
+    }
+
+    public boolean isR1ExternalMediaActive() {
+        return hardwareAdapter != null && hardwareAdapter.isExternalMediaActive();
+    }
+
+    public String getR1ExternalMediaStatus() {
+        return hardwareAdapter != null ? hardwareAdapter.getExternalMediaStatus() : "Unavailable";
+    }
+
+    public void setR1ExternalMediaEnabled(boolean enabled) {
+        config.setR1ExternalStandbyEnabled(enabled);
+        if (hardwareAdapter != null) {
+            btHardwareReportSuppressDepth.incrementAndGet();
+            try {
+                hardwareAdapter.setBluetoothSinkEnabled(enabled);
+            } finally {
+                btHardwareReportSuppressDepth.decrementAndGet();
+            }
+        }
+        appendLog("R1", "external_media(BT/DLNA/AirPlay)=" + enabled + " status=" + getR1ExternalMediaStatus());
+        reportBluetoothStateAsync("local_ui", null, true);
+        notifyUi();
+    }
+
+    private final java.util.concurrent.atomic.AtomicInteger btHardwareReportSuppressDepth =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private volatile String lastReportedBtKey = "";
+
+    private void reportBluetoothStateAsync(final String source, final String taskId, final boolean force) {
+        final HardwareAdapter hw = hardwareAdapter;
+        if (hw == null || !hw.supportsBluetoothSink()) {
+            return;
+        }
+        final boolean enabled = hw.isBluetoothSinkEnabled();
+        final boolean btConnected = hw.isBluetoothSinkConnected();
+        final String peerName = hw.getBluetoothSinkPeerName();
+        final boolean discoverable = hw.isBluetoothSinkDiscoverable();
+        final String key = enabled + "|" + btConnected + "|" + peerName + "|" + discoverable;
+        if (!force && taskId == null && key.equals(lastReportedBtKey)) {
+            return;
+        }
+        lastReportedBtKey = key;
+        sendAsync(new Runnable() {
+            @Override
+            public void run() {
+                NorthboundSession s = activeSession;
+                if (s != null && connected) {
+                    try {
+                        s.sendBluetoothState(enabled, btConnected, peerName, discoverable, source, taskId);
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        });
+    }
+
+    public void applyLocalProvisioning(homes.mymate.gateway.protocol.LocalProvisioningPolicy.ProvisionRequest req) {
+        if (req == null || !req.valid) {
+            return;
+        }
+        if (!req.language.isEmpty()) {
+            config.setLanguage(req.language);
+        }
+        if (!req.profileId.isEmpty()) {
+            config.setDeviceProfileId(req.profileId);
+        }
+        if (!req.deviceId.isEmpty() || !req.roomName.isEmpty()) {
+            config.saveIdentity(
+                    req.deviceId.isEmpty() ? config.getDeviceId() : req.deviceId,
+                    req.roomName.isEmpty() ? config.getRoomName() : req.roomName);
+        }
+        if (req.r1AmbientLight != null) {
+            setR1AmbientLightEnabled(req.r1AmbientLight.booleanValue());
+        }
+        if (req.r1AudioReactive != null) {
+            setR1AudioReactiveLightEnabled(req.r1AudioReactive.booleanValue());
+        }
+        if (req.r1StockSoundEffect != null) {
+            setR1StockSoundEffectEnabled(req.r1StockSoundEffect.booleanValue());
+        }
+        if (req.r1EqPreset != null && !req.r1EqPreset.isEmpty()) {
+            setR1EqPresetId(req.r1EqPreset);
+        }
+        if (req.r1ExternalStandby != null) {
+            setR1ExternalMediaEnabled(req.r1ExternalStandby.booleanValue());
+        }
+        if (req.gatewayVadEnabled != null || (req.gatewayVadMode != null && !req.gatewayVadMode.isEmpty())) {
+            // A1 audit follow-up: the gateway_vad switch is externally flippable at provision time
+            // (tools/provision_r1.py --gateway-vad / --gateway-vad-mode); shipped default stays on/triggered.
+            if (req.gatewayVadEnabled != null) {
+                config.setGatewayVadEnabled(req.gatewayVadEnabled.booleanValue());
+            }
+            if (req.gatewayVadMode != null && !req.gatewayVadMode.isEmpty()) {
+                config.setGatewayVadMode(req.gatewayVadMode);
+            }
+            applyGatewayVadSettings();
+        }
+        String label = !req.roomName.isEmpty() ? ("Core (" + req.roomName + ")") : req.coreHost;
+        config.upsertProfileAndSelect(label, req.coreHost, req.gatewayPort, req.webPort, req.bearerToken);
+        if (!req.roomName.isEmpty()) {
+            pendingCoreRoomSync = true;
+        }
+        appendLog("PROVISION", "Applied local provisioning host=" + req.coreHost
+                + " gw=" + req.gatewayPort + " web=" + req.webPort
+                + " room=" + config.getRoomName() + " dev=" + config.getDeviceId()
+                + " vad_enabled=" + config.isGatewayVadEnabled()
+                + " vad_mode=" + config.getGatewayVadMode());
+        reloadConfigAndReconnect();
+    }
+
+    public void requestCoreRoomSync() {
+        String r = config != null ? config.getRoomName() : "";
+        if (r != null && !r.trim().isEmpty()) {
+            pendingCoreRoomSync = true;
+        }
+    }
+
+    private void syncRoomMetaToCoreIfPending() {
+        if (!pendingCoreRoomSync) {
+            return;
+        }
+        final String host = config.getCoreHost();
+        final int webPort = config.getWebPort();
+        final String devId = resolveEffectiveDeviceId();
+        final String room = config.getRoomName();
+        final String token = config.getBearerToken();
+        final String expectedCoreId = config.getActiveCoreId();
+        if (host == null || host.trim().isEmpty() || devId == null || devId.trim().isEmpty()
+                || room == null || room.trim().isEmpty()) {
+            pendingCoreRoomSync = false;
+            return;
+        }
+        sendAsync(new Runnable() {
+            @Override
+            public void run() {
+                CoreApiClient.ActionOutcome out = CoreApiClient.updateDeviceMetaWithResult(
+                        host, webPort, devId, null, room.trim(), token, expectedCoreId);
+                if (out.ok) {
+                    pendingCoreRoomSync = false;
+                    appendLog("PROVISION", "Synced room='" + room.trim()
+                            + "' to Core /api/v0/device-meta/" + devId);
+                    android.util.Log.i("HomeMateProvision", "Synced room='" + room.trim()
+                            + "' to Core /api/v0/device-meta/" + devId);
+                } else {
+                    if (out.httpCode >= 400 && out.httpCode < 500) {
+                        // Auth/validation rejection won't heal by itself; avoid retry spam until re-provisioned.
+                        pendingCoreRoomSync = false;
+                    }
+                    appendLog("PROVISION", "Core device-meta room sync skipped/failed (HTTP "
+                            + out.httpCode + "); set room in Core Web Console or supply Bearer token");
+                    android.util.Log.w("HomeMateProvision", "Core device-meta room sync failed (HTTP "
+                            + out.httpCode + ") for " + devId);
+                }
+            }
+        });
+    }
+
     private boolean canStartLiveMicCapture() {
         if (!hasRecordAudioPermission()) {
             return false;
@@ -1293,10 +1770,151 @@ public final class GatewayService extends Service {
         transcriptState.resetForCoreSwitch();
         resetFloatingPetBubbleBaseline();
         pendingConfirmation = null;
-        lastFailedReflexSyncHash = "";
+        resetReflexSyncFailureState();
         voiceAuthRequired = false;
         apiAuthRequired = false;
         assistantState = "idle";
+    }
+
+    private boolean isLowPowerOr32BitDevice() {
+        boolean is32BitOnly = false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                String[] abis64 = Build.SUPPORTED_64_BIT_ABIS;
+                is32BitOnly = (abis64 == null || abis64.length == 0);
+            } else {
+                is32BitOnly = true;
+            }
+        } catch (Throwable ignored) {
+            is32BitOnly = LocalKwsEngine.is32BitArmArchitecture();
+        }
+        return is32BitOnly || isR1HardwareDetected();
+    }
+
+    /**
+     * Loads and publishes the gateway Silero VAD (issue {@code #40}). Runs on the KWS
+     * asset-preparer thread. The pinned model is verified by SHA-256 before use; a mismatched or
+     * missing model simply leaves VAD off (energy endpointing, today's behaviour) — never a
+     * wrong model.
+     */
+    private void initGatewayVadEngine() {
+        if (!config.isGatewayVadEnabled()) {
+            appendLog("VAD", "disabled by switch (gateway_vad=false)");
+            return;
+        }
+        LocalVadEngine vad = vadEngine;
+        if (vad == null) {
+            vad = new LocalVadEngine();
+            vadEngine = vad;
+        }
+        vad.setMode(LocalVadEngine.Mode.fromId(config.getGatewayVadMode(), LocalVadEngine.DEFAULT_MODE));
+        File modelFile = new File(KwsAssetInstaller.getKwsWorkDir(this), "model/" + LocalVadEngine.MODEL_FILE);
+        if (!LocalVadEngine.isPinnedModel(modelFile)) {
+            appendLog("VAD", String.format(Locale.US,
+                    "model missing or sha256 mismatch (%s); energy VAD stays in use",
+                    modelFile.getAbsolutePath()));
+            return;
+        }
+        try {
+            // Publish WITH the factory + model file (P1-3): benchmark() then measures on an
+            // ISOLATED temporary scorer instead of perturbing this live capture scorer's state.
+            LocalVadEngine.ScorerFactory scorerFactory = new LocalVadEngine.SherpaScorerFactory();
+            vad.publish(scorerFactory.create(modelFile), scorerFactory, modelFile);
+            gatewayVadReady = true;
+            appendLog("VAD", String.format(Locale.US,
+                    "silero vad published (mode=%s sha256=%s)",
+                    vad.getMode().id, LocalVadEngine.MODEL_SHA256.substring(0, 12)));
+            NorthboundSession s = activeSession;
+            if (s != null) {
+                s.setGatewayVadAdvertised(true);
+                s.attachLocalVadEngine(vad);
+            }
+        } catch (Throwable t) {
+            gatewayVadReady = false;
+            appendLog("VAD", "native VAD unavailable: " + t.getClass().getSimpleName()
+                    + (t.getMessage() != null ? ": " + t.getMessage() : ""));
+        }
+    }
+
+    /** Pre-verification B hook: measured per-block VAD cost on THIS device (ms per call). */
+    public long[] benchmarkGatewayVad(int blocks) {
+        LocalVadEngine vad = vadEngine;
+        return vad != null ? vad.benchmark(blocks, 2560) : null;
+    }
+
+    /**
+     * Re-applies the {@code gateway_vad} switch + mode from config WITHOUT a service restart
+     * (provisioning-flag flip). Off: the mode still follows config and the CURRENT session stops
+     * advertising the capability immediately (a later reconnect keeps it off because
+     * {@code gatewayVadReady} is cleared). On: the same gated init runs again — {@code publish()}
+     * replaces any previous scorer, so this is idempotent for an already-published engine.
+     */
+    public void applyGatewayVadSettings() {
+        LocalVadEngine vad = vadEngine;
+        if (vad != null) {
+            vad.setMode(LocalVadEngine.Mode.fromId(config.getGatewayVadMode(), LocalVadEngine.DEFAULT_MODE));
+        }
+        if (!config.isGatewayVadEnabled()) {
+            gatewayVadReady = false;
+            NorthboundSession s = activeSession;
+            if (s != null) {
+                s.setGatewayVadAdvertised(false);
+            }
+            appendLog("VAD", "switch off applied live (gateway_vad=false)");
+            return;
+        }
+        initGatewayVadEngine();
+    }
+
+    /**
+     * DEV-ONLY: starts the bounded (30 s) hardware AEC measurement tee (issue {@code #40} §8).
+     * Owner-triggered via {@code tools/provision_r1.py --r1-control --aec-probe on}; results are
+     * three WAVs + {@code meta.json} under the app's own external files dir for {@code adb pull}
+     * and offline analysis with {@code tools/aec_erle.py}. Never runs on its own.
+     */
+    public synchronized boolean startAecProbe() {
+        homes.mymate.gateway.protocol.AecCaptureTee tee = audioEngine != null ? audioEngine.getAecProbeTee() : null;
+        if (tee != null && tee.isRunning()) {
+            appendLog("AECPROBE", "already running since " + tee.startedAtMs());
+            return false;
+        }
+        File dir = new File(getExternalFilesDir(null), "aec-probe");
+        tee = new homes.mymate.gateway.protocol.AecCaptureTee(dir);
+        audioEngine.attachAecProbe(tee);
+        boolean started = tee.start();
+        appendLog("AECPROBE", String.format(Locale.US,
+                "start ok=%s dir=%s cap=%dms raw_err=%s",
+                started, dir.getAbsolutePath(),
+                homes.mymate.gateway.protocol.AecCaptureTee.CAPTURE_MS,
+                tee.getRawInitError()));
+        return started;
+    }
+
+    /** DEV-ONLY: stops a running AEC probe and finalizes the WAVs (idempotent). */
+    public synchronized void stopAecProbe(String note) {
+        if (audioEngine == null) {
+            return;
+        }
+        homes.mymate.gateway.protocol.AecCaptureTee tee = audioEngine.getAecProbeTee();
+        if (tee != null && tee.isRunning()) {
+            tee.stop(note);
+            appendLog("AECPROBE", "stopped (" + note + ") files="
+                    + java.util.Arrays.toString(homes.mymate.gateway.protocol.AecCaptureTee.OUTPUT_FILES));
+        }
+    }
+
+    private void applyDeviceAcousticAndPlaybackProfile() {
+        DeviceProfile dp = DeviceProfile.resolve(this, config.getDeviceProfileId(), isR1HardwareDetected());
+        boolean lowPower = isLowPowerOr32BitDevice() || dp.isHeadless;
+        if (kwsEngine != null) {
+            kwsEngine.setLowPowerDevice(lowPower);
+            kwsEngine.setFarFieldSpeaker(dp.isHeadless || isR1HardwareDetected());
+        }
+        if (audioEngine != null) {
+            boolean lanLowLatency = dp.isHeadless
+                    && homes.mymate.gateway.protocol.MediaPlaybackBufferPolicy.isRfc1918OrLoopbackHost(config.getCoreHost());
+            audioEngine.setLowLatencyLanPlayback(lanLowLatency);
+        }
     }
 
     public void reloadConfigAndReconnect() {
@@ -1304,6 +1922,7 @@ public final class GatewayService extends Service {
         fromBootRestricted = false;
         startInForeground();
         audioEngine.configure(config.isUseVoiceCommAec(), config.isSoftwareAecEnabled(), config.getUplinkGain());
+        applyDeviceAcousticAndPlaybackProfile();
         if (kwsEngine != null) {
             kwsEngine.setSensitivity(config.getKwsThreshold(), config.getKwsScore());
         }
@@ -1350,6 +1969,21 @@ public final class GatewayService extends Service {
 
     private final Object reflexSyncLock = new Object();
     private volatile String lastFailedReflexSyncHash = "";
+    private volatile long lastFailedReflexRetryAfterMs = 0L;
+    private volatile int reflexSyncFailureStreak = 0;
+
+    private static boolean isTransientReflexSyncFailure(String detail) {
+        if (detail == null) {
+            return false;
+        }
+        return detail.contains("reload_timeout") || detail.contains("jni_reload_failed");
+    }
+
+    private void resetReflexSyncFailureState() {
+        lastFailedReflexSyncHash = "";
+        lastFailedReflexRetryAfterMs = 0L;
+        reflexSyncFailureStreak = 0;
+    }
 
     private void syncReflexTableFromSnapshot(CoreApiClient.CoreSnapshot snap) {
         if (!connected || snap == null || snap.reflexTable == null || kwsEngine == null) {
@@ -1383,10 +2017,14 @@ public final class GatewayService extends Service {
                 if (s != null) {
                     s.syncLocalKwsMetadata(currentHash, table.wakeWords, table.retreatWords);
                 }
+                resetReflexSyncFailureState();
                 return;
             }
             if (table.hash.equals(lastFailedReflexSyncHash)) {
-                return;
+                long retryAfter = lastFailedReflexRetryAfterMs;
+                if (retryAfter <= 0L || System.currentTimeMillis() < retryAfter) {
+                    return;
+                }
             }
             LocalKwsEngine.ValidationResult vr = kwsEngine.deployKeywords(
                     table.compiledKeywordsTxt,
@@ -1394,7 +2032,7 @@ public final class GatewayService extends Service {
                     config.getKwsThreshold(),
                     config.getKwsScore());
             if (vr.valid) {
-                lastFailedReflexSyncHash = "";
+                resetReflexSyncFailureState();
                 NorthboundSession s = activeSession;
                 if (s != null) {
                     s.syncLocalKwsMetadata(kwsEngine.getCurrentKeywordsHash(), table.wakeWords, table.retreatWords);
@@ -1402,7 +2040,16 @@ public final class GatewayService extends Service {
                 appendLog("KWS", "Synced " + vr.keywordCount + " reflex word(s) from Core (hash=" + table.hash + ")");
             } else {
                 lastFailedReflexSyncHash = table.hash;
-                appendLog("KWS", "Skipped Core reflex sync (" + vr.detail + ")");
+                if (isTransientReflexSyncFailure(vr.detail)) {
+                    int streak = Math.min(4, reflexSyncFailureStreak);
+                    reflexSyncFailureStreak = streak + 1;
+                    long backoffMs = 15_000L << streak; // 15s, 30s, 60s, 120s, 240s
+                    lastFailedReflexRetryAfterMs = System.currentTimeMillis() + backoffMs;
+                    appendLog("KWS", "Transient Core reflex sync error (" + vr.detail + "); retrying in " + (backoffMs / 1000L) + "s");
+                } else {
+                    lastFailedReflexRetryAfterMs = 0L; // syntax/token error: wait until Core table hash changes
+                    appendLog("KWS", "Skipped Core reflex sync (" + vr.detail + ")");
+                }
             }
         }
     }
@@ -1898,6 +2545,9 @@ public final class GatewayService extends Service {
         }
         final long now = System.currentTimeMillis();
         assistantState = "listening";
+        if (hardwareAdapter != null) {
+            hardwareAdapter.onVoiceTurnStarted();
+        }
         syncHardwareAndMedia();
         notifyUi();
         sendAsync(new Runnable() {
@@ -2139,6 +2789,10 @@ public final class GatewayService extends Service {
         final List<String> flushed = audioEngine.stopAndFlush();
         final long latencyMs = Math.max(1L, System.currentTimeMillis() - t0);
         acousticGuard.onPlaybackStopped();
+        if (hardwareAdapter != null) {
+            hardwareAdapter.onPlaybackStopped();
+            hardwareAdapter.onRetreatTriggered();
+        }
         assistantState = "idle";
         syncHardwareAndMedia();
         notifyUi();
@@ -2200,9 +2854,26 @@ public final class GatewayService extends Service {
         }
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean lastSyncedVoiceTurnActive =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     private void syncHardwareAndMedia() {
         if (hardwareAdapter != null) {
-            hardwareAdapter.syncAssistantLedState(assistantState, isMuted(), connected);
+            boolean voiceTurnNow = "wake".equalsIgnoreCase(assistantState)
+                    || "listening".equalsIgnoreCase(assistantState)
+                    || "hearing".equalsIgnoreCase(assistantState)
+                    || "thinking".equalsIgnoreCase(assistantState)
+                    || "speaking".equalsIgnoreCase(assistantState);
+            boolean wasActive = lastSyncedVoiceTurnActive.getAndSet(voiceTurnNow);
+            if (wasActive && !voiceTurnNow) {
+                hardwareAdapter.onVoiceTurnFinished();
+            }
+            String effectiveLedState = assistantState;
+            if (("idle".equalsIgnoreCase(effectiveLedState) || effectiveLedState == null || effectiveLedState.isEmpty())
+                    && audioEngine.hasActiveMediaPlayback()) {
+                effectiveLedState = "music";
+            }
+            hardwareAdapter.syncAssistantLedState(effectiveLedState, isMuted(), connected);
         }
         if (mediaSessionController != null) {
             CoreApiClient.CoreSnapshot snap = transcriptState.getSnapshot();
@@ -2473,6 +3144,11 @@ public final class GatewayService extends Service {
             return;
         }
         String currentHost = config.getCoreHost();
+        if (DeviceRoutingPolicy.isLoopbackHost(currentHost)) {
+            // Standalone speaker pinned to its own local Core (127.0.0.1) must stay on loopback
+            // across brief Core restarts / APK upgrades instead of defecting to a remote LAN Core.
+            return;
+        }
         List<GatewayConfig.ServerProfile> profiles = config.getServerProfiles();
         // 1. First try alternate routes (e.g. Tailscale <-> LAN) on the SAME active Core profile
         // Security (P0-1): verify /api/v0/auth core_id match before transmitting bearerToken or switching.
@@ -2641,10 +3317,12 @@ public final class GatewayService extends Service {
                             public void onHelloAck(long generation, int negotiatedProtocol) {
                                 connected = true;
                                 voiceAuthRequired = false;
-                                lastFailedReflexSyncHash = "";
+                                resetReflexSyncFailureState();
+                                applyDeviceAcousticAndPlaybackProfile();
                                 connectionStatus = host + " · v" + negotiatedProtocol;
                                 updateNotification("Online · " + host);
                                 syncHardwareAndMedia();
+                                syncRoomMetaToCoreIfPending();
                                 refreshCoreSnapshotNow();
                                 notifyUi();
                             }
@@ -2676,6 +3354,7 @@ public final class GatewayService extends Service {
                             @Override
                             public void onAssistantStateChanged(String state) {
                                 assistantState = state;
+                                assistantStateFrameCount.incrementAndGet();
                                 syncHardwareAndMedia();
                                 notifyUi();
                             }
@@ -2696,13 +3375,46 @@ public final class GatewayService extends Service {
                             }
 
                             @Override
+                            public void onBluetoothSetRequested(boolean enabled, String taskId) {
+                                config.setR1ExternalStandbyEnabled(enabled);
+                                HardwareAdapter hw = hardwareAdapter;
+                                boolean actualEnabled = false;
+                                boolean btConnected = false;
+                                String peerName = "";
+                                boolean discoverable = false;
+                                btHardwareReportSuppressDepth.incrementAndGet();
+                                try {
+                                    if (hw != null && hw.supportsBluetoothSink()) {
+                                        hw.setBluetoothSinkEnabled(enabled);
+                                        actualEnabled = hw.isBluetoothSinkEnabled();
+                                        btConnected = hw.isBluetoothSinkConnected();
+                                        peerName = hw.getBluetoothSinkPeerName();
+                                        discoverable = hw.isBluetoothSinkDiscoverable();
+                                    }
+                                    lastReportedBtKey = actualEnabled + "|" + btConnected + "|" + peerName + "|" + discoverable;
+                                } finally {
+                                    btHardwareReportSuppressDepth.decrementAndGet();
+                                }
+                                appendLog("R1", "core bluetooth_set=" + enabled + " -> actual=" + actualEnabled
+                                        + " status=" + getR1ExternalMediaStatus());
+                                NorthboundSession cur = activeSession;
+                                if (cur != null) {
+                                    try {
+                                        cur.sendBluetoothState(actualEnabled, btConnected, peerName, discoverable, "core_set", taskId);
+                                    } catch (IOException ignored) {
+                                    }
+                                }
+                                notifyUi();
+                            }
+
+                            @Override
                             public void onPlayWav(String taskId, String channel, byte[] wavBytes) {
                                 if (!"media".equalsIgnoreCase(channel) && !"music".equalsIgnoreCase(channel)) {
                                     assistantState = "speaking";
                                 }
+                                audioEngine.playWav(taskId, channel, wavBytes);
                                 syncHardwareAndMedia();
                                 notifyUi();
-                                audioEngine.playWav(taskId, channel, wavBytes);
                             }
 
                             @Override
@@ -2710,9 +3422,9 @@ public final class GatewayService extends Service {
                                 if (!"media".equalsIgnoreCase(channel) && !"music".equalsIgnoreCase(channel)) {
                                     assistantState = "speaking";
                                 }
+                                audioEngine.beginStream(taskId, channel, sampleRate, channels);
                                 syncHardwareAndMedia();
                                 notifyUi();
-                                audioEngine.beginStream(taskId, channel, sampleRate, channels);
                             }
 
                             @Override
@@ -2787,6 +3499,26 @@ public final class GatewayService extends Service {
                             }
 
                             @Override
+                            public NorthboundSession.AudioEqApplyResult onAudioEqRequested(
+                                    String curve, List<Object> bands, String source) {
+                                // Core's output tone reaches the device ONLY through an honest
+                                // device application (issue #40): the receipt's active_values say
+                                // what really renders; no fake confirmations.
+                                HardwareAdapter hw = hardwareAdapter;
+                                if (hw == null) {
+                                    return NorthboundSession.AudioEqApplyResult.failure(
+                                            "audio_eq_unsupported", "no hardware adapter");
+                                }
+                                NorthboundSession.AudioEqApplyResult res = hw.applyCoreAudioEq(curve, bands);
+                                appendLog("EQ", String.format(Locale.US,
+                                        "core audio_eq curve=%s source=%s applied=%s%s",
+                                        curve, source, res.applied,
+                                        res.detail != null ? " detail=" + res.detail : ""));
+                                notifyUi();
+                                return res;
+                            }
+
+                            @Override
                             public void onProtocolFrameLog(String direction, String frameType, String rawJson) {
                                 if ("audio_chunk".equals(frameType) || "near_end_presence".equals(frameType) || "play_chunk".equals(frameType)) {
                                     return;
@@ -2805,6 +3537,17 @@ public final class GatewayService extends Service {
                 session.setAecTailMs(aecOn ? 160 : 0);
                 session.setInitialMuted(desiredMuted);
                 session.setInitialVolumeLinear(audioEngine.getCurrentHardwareVolumeLinear());
+                HardwareAdapter hwForHello = hardwareAdapter;
+                if (hwForHello != null && hwForHello.supportsBluetoothSink()) {
+                    session.setBluetoothSinkSupported(true);
+                    session.setInitialBluetoothState(
+                            hwForHello.isBluetoothSinkEnabled(),
+                            hwForHello.isBluetoothSinkConnected(),
+                            hwForHello.getBluetoothSinkPeerName(),
+                            hwForHello.isBluetoothSinkDiscoverable());
+                } else {
+                    session.setBluetoothSinkSupported(false);
+                }
                 if (session.getBlockGeneration("kws") == 0L
                         || DeviceRoutingPolicy.isDot2DefaultKwsSensitivity(
                                 session.getKwsThreshold(), session.getKwsScore())) {
@@ -2813,6 +3556,12 @@ public final class GatewayService extends Service {
                 session.setAuthToken(authToken);
                 session.setLocalOfflineKwsReady(kwsEngine != null && kwsEngine.isProcessReady());
                 session.attachLocalKwsEngine(kwsEngine);
+                // gateway_vad capability + facts ride the hello only when the pinned model is
+                // verified and the engine is published; a connect before that honestly omits it.
+                if (gatewayVadReady && vadEngine != null) {
+                    session.setGatewayVadAdvertised(true);
+                    session.attachLocalVadEngine(vadEngine);
+                }
                 activeSession = session;
                 session.sendHello();
 

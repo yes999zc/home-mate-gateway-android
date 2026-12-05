@@ -29,7 +29,7 @@ def resolve_core_repo() -> Path:
     if env_override:
         return Path(env_override).expanduser().resolve()
     for candidate in (ROOT_DIR.parent / "home-mate", ROOT_DIR.parent / "home mate b"):
-        if candidate.is_dir():
+        if (candidate / "crates" / "hm-core").is_dir():
             return candidate.resolve()
     return (ROOT_DIR.parent / "home-mate").resolve()
 

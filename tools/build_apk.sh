@@ -278,6 +278,10 @@ javac --release 11 \
   -d "$CLASSES_DIR" \
   "${JAVA_SOURCES[@]}"
 
+if [[ -f "$ROOT_DIR/tools/check_api22_compat.py" ]]; then
+  python3 "$ROOT_DIR/tools/check_api22_compat.py" "$CLASSES_DIR"
+fi
+
 echo "[3/6] Converting JVM bytecode to Dalvik DEX with d8..."
 CLASS_FILES=()
 while IFS= read -r -d '' file; do
@@ -314,9 +318,13 @@ cp "$FINAL_APK" "$RELEASE_SLIM_APK"
 SLIM_SIZE=$(stat -f%z "$RELEASE_SLIM_APK" 2>/dev/null || stat -c%s "$RELEASE_SLIM_APK")
 echo "  -> Built slim APK: $RELEASE_SLIM_APK (${SLIM_SIZE} bytes)"
 
-# [5/6] Package Official Android NDK JNI Sherpa-ONNX (libsherpa-onnx-jni.so) + WenetSpeech Zipformer int8 model
+# [5/6] Package Official Android NDK JNI Sherpa-ONNX (libsherpa-onnx-jni.so) + WenetSpeech Zipformer int8 model + Silero VAD
 KWS_BUNDLE_DIR="${HM_KWS_BUNDLE_DIR:-$HOME/.home-mate/kws-build/bundle}"
 SHERPA_AAR_DIR="${HM_SHERPA_AAR_DIR:-$HOME/.home-mate/android-deps/sherpa-aar}"
+# Gateway Silero VAD model (issue #40). Same audited file the Linux gateway pins
+# (Core hm-release manifest.rs SILERO_VAD_SHA256); the build refuses a different file.
+VAD_MODEL_FILE="${HM_VAD_MODEL:-$KWS_BUNDLE_DIR/model/silero_vad.onnx}"
+VAD_MODEL_SHA256="9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
 
 if [[ -d "$KWS_BUNDLE_DIR/model" && -f "$SHERPA_AAR_DIR/jni/arm64-v8a/libsherpa-onnx-jni.so" ]]; then
   echo "[5/6] Packaging Android NDK JNI Sherpa-ONNX (arm64-v8a) & WenetSpeech KWS model..."
@@ -330,6 +338,35 @@ if [[ -d "$KWS_BUNDLE_DIR/model" && -f "$SHERPA_AAR_DIR/jni/arm64-v8a/libsherpa-
             decoder-epoch-13-avg-2-chunk-16-left-64.onnx \
             joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx; do
     cp "$KWS_BUNDLE_DIR/model/$mf" "$STAGE_DIR/assets/kws/model/$mf"
+  done
+
+  # Silero VAD model: sha256-pinned, uncompressed (AssetManager openFd length check).
+  if [[ -f "$VAD_MODEL_FILE" ]]; then
+    VAD_ACTUAL_SHA256="$(shasum -a 256 "$VAD_MODEL_FILE" 2>/dev/null | awk '{print $1}')"
+    if [[ "$VAD_ACTUAL_SHA256" != "$VAD_MODEL_SHA256" ]]; then
+      echo "ERROR: silero_vad.onnx sha256 mismatch: expected $VAD_MODEL_SHA256, got ${VAD_ACTUAL_SHA256:-none} ($VAD_MODEL_FILE)" >&2
+      exit 1
+    fi
+    cp "$VAD_MODEL_FILE" "$STAGE_DIR/assets/kws/model/silero_vad.onnx"
+    echo "  -> Silero VAD model verified (${VAD_MODEL_SHA256:0:12}...) and staged"
+  else
+    echo "  -> WARNING: silero_vad.onnx not found at $VAD_MODEL_FILE; gateway_vad stays OFF in this APK."
+  fi
+
+  # Build guard (pre-verification A, enforced on every build): every native method declared in
+  # Vad.java must exist as a Java_com_k2fsa_sherpa_onnx_Vad_* symbol in EVERY packaged .so.
+  # `nm -D --defined-only` on a stripped/missing export fails the build before it ships.
+  NM_BIN="${NM_BIN:-nm}"
+  VAD_NATIVES_EXPECTED=9
+  for so_abi in arm64-v8a armeabi-v7a; do
+    SO_PATH="$SHERPA_AAR_DIR/jni/$so_abi/libsherpa-onnx-jni.so"
+    [[ -f "$SO_PATH" ]] || continue
+    VAD_SYMBOLS="$("$NM_BIN" -D --defined-only "$SO_PATH" 2>/dev/null | awk '{print $NF}' | grep -c '^Java_com_k2fsa_sherpa_onnx_Vad_' || true)"
+    if [[ "$VAD_SYMBOLS" -lt "$VAD_NATIVES_EXPECTED" ]]; then
+      echo "ERROR: $SO_PATH exports only $VAD_SYMBOLS Vad_* JNI symbols (need >= $VAD_NATIVES_EXPECTED for Vad.java); refusing to package." >&2
+      exit 1
+    fi
+    echo "  -> JNI guard OK: $so_abi libsherpa-onnx-jni.so exports $VAD_SYMBOLS Java_com_k2fsa_sherpa_onnx_Vad_* symbols"
   done
 
   if [[ -d "$ROOT_DIR/app/src/pet/assets/pet" ]]; then
@@ -383,7 +420,7 @@ if [[ -d "$KWS_BUNDLE_DIR/model" && -f "$SHERPA_AAR_DIR/jni/arm64-v8a/libsherpa-
   "version_code": ${VERSION_CODE},
   "version_name": "${VERSION_NAME}",
   "apk_url": "hm.apk",
-  "notes": "v${VERSION_NAME}: Xiao Rui pixel mascot & floating overlay (Pet Pack Spec v1), fail-closed core_id Bearer pinning, WebView & bounded network hardening, HTTPS release checks, and Android 12-15 overlay/FGS compliance."
+  "notes": "v${VERSION_NAME}: A1 R1 voice front-end (per-class keyword handling via KwsDeploy.intents, retreat self-hear guard with playback overlap, block-aligned gateway Silero VAD + gateway_vad capability, duplex single-writer fix, Core audio_eq applied via R1AudioEqController with honest receipts, dev-only hardware AEC probe, stable provisioned device id via system settings) on top of the v2.5.x R1 device module."
 }
 EOF
 else

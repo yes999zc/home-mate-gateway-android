@@ -61,10 +61,17 @@ public final class LocalKwsEngine {
             + "t uì y í x ià b a @退一下吧\n";
 
     private static final float KWS_AGC_TARGET_RMS = 0.10f; // ~ -20 dBFS optimal for Zipformer KWS
-    private static final float KWS_AGC_MIN_SPEECH_RMS = 0.002f; // ~ -54 dBFS
+    private static final float KWS_AGC_QUIET_FLOOR_RMS = 0.0032f; // ~ -50 dBFS: below this, never boost faint cross-room bleed
+    private static final float KWS_AGC_MIN_SPEECH_RMS = 0.0045f; // ~ -47 dBFS: speech threshold to engage AGC ramp
     private static final float KWS_AGC_IDLE_FLOOR_GAIN = 1.5f;
     private static final float KWS_AGC_MAX_GAIN = 3.5f;
+    private static final float KWS_AGC_FARFIELD_MAX_GAIN = 2.2f;
     private static final long MIN_WAKE_DURATION_MS = 280L;
+
+    public static final long DEFAULT_RELOAD_WAIT_TIMEOUT_MS = 3500L;
+    public static final long LOW_POWER_RELOAD_WAIT_TIMEOUT_MS = 15_000L;
+    public static final int MAX_FRESH_QUEUE_BLOCKS = 8; // ~640ms @ 80ms/block; bounds queue lag on slow CPUs
+    public static final long MAX_PCM_BLOCK_AGE_MS = 650L;
 
     private static final long IDLE_STREAM_RESET_INTERVAL_MS = 6L * 60L * 1000L; // 6 minutes
     private static final int SILENCE_BLOCKS_FOR_RESET = 25; // 2.0s of quiet @ 80ms/block
@@ -175,13 +182,16 @@ public final class LocalKwsEngine {
     private final EventListener listener;
     private volatile AssetPreparer assetPreparer;
 
-    private final ArrayBlockingQueue<PcmBlock> pcmQueue = new ArrayBlockingQueue<PcmBlock>(64);
+    private final ArrayBlockingQueue<PcmBlock> pcmQueue = new ArrayBlockingQueue<PcmBlock>(MAX_FRESH_QUEUE_BLOCKS);
     private final Set<String> validTokenSet = new HashSet<String>();
     private final Set<String> retreatWordSet = new HashSet<String>(DEFAULT_RETREAT_WORDS);
 
     private volatile boolean running = false;
     private volatile boolean processReady = false;
     private volatile String activeEngineMode = MODE_ASR_HYBRID;
+    private volatile boolean lowPowerDevice = is32BitArmArchitecture();
+    private volatile boolean farFieldSpeaker = false;
+    private volatile int configuredNumThreads = 0; // 0 = auto
     private double threshold = 0.22;
     private double score = 3.00;
     private String currentKeywordsHash = "";
@@ -197,9 +207,13 @@ public final class LocalKwsEngine {
     private boolean lastReloadSucceeded = true;
     private String lastReloadDetail = "applied";
     private volatile boolean forceAwaitReloadForTest = false;
-    private volatile long reloadWaitTimeoutMs = 3500L;
+    private volatile boolean reloadTimeoutOverridden = false;
+    private volatile long reloadWaitTimeoutMs = is32BitArmArchitecture()
+            ? LOW_POWER_RELOAD_WAIT_TIMEOUT_MS
+            : DEFAULT_RELOAD_WAIT_TIMEOUT_MS;
     private final AtomicLong detectionCount = new AtomicLong(0);
     private final AtomicLong restartCount = new AtomicLong(0);
+    private final AtomicLong droppedBacklogBlocks = new AtomicLong(0);
     private Thread supervisorThread;
 
     public LocalKwsEngine(File workDir, File nativeLibDir, String deviceId, EventListener listener) {
@@ -579,8 +593,71 @@ public final class LocalKwsEngine {
         return score;
     }
 
+    public static boolean is32BitArmArchitecture() {
+        String arch = System.getProperty("os.arch", "");
+        String low = arch != null ? arch.toLowerCase(Locale.US) : "";
+        return (low.startsWith("arm") && !low.contains("64") && !low.contains("aarch64"));
+    }
+
+    public static int resolveRecommendedNumThreads(
+            int availableProcessors,
+            boolean lowPowerOr32Bit,
+            int configuredOverride) {
+        if (configuredOverride > 0) {
+            return Math.max(1, Math.min(4, configuredOverride));
+        }
+        if (lowPowerOr32Bit) {
+            return 1;
+        }
+        return Math.max(1, Math.min(2, Math.max(1, availableProcessors) / 2));
+    }
+
+    public static boolean isStalePcmBlock(long capturedWallMs, long nowWallMs) {
+        if (capturedWallMs <= 0L || nowWallMs <= capturedWallMs) {
+            return false;
+        }
+        return (nowWallMs - capturedWallMs) > MAX_PCM_BLOCK_AGE_MS;
+    }
+
+    public void setLowPowerDevice(boolean lowPower) {
+        this.lowPowerDevice = lowPower;
+        if (!reloadTimeoutOverridden) {
+            this.reloadWaitTimeoutMs = lowPower
+                    ? LOW_POWER_RELOAD_WAIT_TIMEOUT_MS
+                    : DEFAULT_RELOAD_WAIT_TIMEOUT_MS;
+        }
+    }
+
+    public boolean isLowPowerDevice() {
+        return lowPowerDevice;
+    }
+
+    public void setFarFieldSpeaker(boolean farField) {
+        this.farFieldSpeaker = farField;
+    }
+
+    public void setNumThreads(int numThreads) {
+        this.configuredNumThreads = numThreads <= 0 ? 0 : Math.max(1, Math.min(4, numThreads));
+    }
+
+    public int getEffectiveNumThreads() {
+        return resolveRecommendedNumThreads(
+                Runtime.getRuntime().availableProcessors(),
+                lowPowerDevice,
+                configuredNumThreads);
+    }
+
+    public long getReloadWaitTimeoutMs() {
+        return reloadWaitTimeoutMs;
+    }
+
+    public long getDroppedBacklogBlocks() {
+        return droppedBacklogBlocks.get();
+    }
+
     public void configureReloadBarrierForTest(boolean forceAwait, long timeoutMs) {
         this.forceAwaitReloadForTest = forceAwait;
+        this.reloadTimeoutOverridden = true;
         this.reloadWaitTimeoutMs = Math.max(50L, timeoutMs);
     }
 
@@ -623,7 +700,9 @@ public final class LocalKwsEngine {
         }
         PcmBlock block = new PcmBlock(pcm16leBytes, capturedWallMs, quiet);
         if (!pcmQueue.offer(block)) {
-            pcmQueue.poll();
+            if (pcmQueue.poll() != null) {
+                droppedBacklogBlocks.incrementAndGet();
+            }
             pcmQueue.offer(block);
         }
     }
@@ -733,7 +812,7 @@ public final class LocalKwsEngine {
                         encoder.getAbsolutePath(),
                         decoder.getAbsolutePath(),
                         joiner.getAbsolutePath());
-                int threads = Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors() / 2));
+                int threads = getEffectiveNumThreads();
                 OnlineModelConfig modelConfig = new OnlineModelConfig(
                         transducer,
                         tokens.getAbsolutePath(),
@@ -754,13 +833,14 @@ public final class LocalKwsEngine {
                 stream = spotter.createStream("");
                 failureStreak = 0;
                 activeEngineMode = MODE_JNI_OFFLINE;
+                pcmQueue.clear();
                 processReady = true;
                 notifyReloadOutcome(loadingReloadSeq, true, "applied");
 
                 if (listener != null) {
                     listener.onKwsReady(snapThr, snapScore, snapHash);
                     listener.onKwsStateChanged("running",
-                            String.format(Locale.US, "ready (thr=%.2f score=%.2f · JNI native offline)", snapThr, snapScore));
+                            String.format(Locale.US, "ready (thr=%.2f score=%.2f · JNI native offline · %dt)", snapThr, snapScore, threads));
                 }
 
                 long fedSamples = 0L;
@@ -775,14 +855,32 @@ public final class LocalKwsEngine {
                     if (block == null || block.pcm == null || block.pcm.length < 2) {
                         continue;
                     }
+                    long nowPollMs = System.currentTimeMillis();
+                    if (isStalePcmBlock(block.capturedWallMs, nowPollMs)) {
+                        int skipped = 1;
+                        while (true) {
+                            PcmBlock next = pcmQueue.peek();
+                            if (next == null || !isStalePcmBlock(next.capturedWallMs, nowPollMs)) {
+                                break;
+                            }
+                            pcmQueue.poll();
+                            skipped++;
+                        }
+                        droppedBacklogBlocks.addAndGet(skipped);
+                        if (skipped >= 3) {
+                            spotter.reset(stream);
+                            consecutiveQuietBlocks = 0;
+                        }
+                        continue;
+                    }
                     if (block.quiet) {
                         consecutiveQuietBlocks++;
                         if (consecutiveQuietBlocks >= SILENCE_BLOCKS_FOR_RESET
-                                && (System.currentTimeMillis() - streamCreatedMs) >= IDLE_STREAM_RESET_INTERVAL_MS) {
+                                && (nowPollMs - streamCreatedMs) >= IDLE_STREAM_RESET_INTERVAL_MS) {
                             // Prevent 24/7 native OnlineStream RSS growth & float32 timestamp drift
                             stream.release();
                             stream = spotter.createStream("");
-                            streamCreatedMs = System.currentTimeMillis();
+                            streamCreatedMs = nowPollMs;
                             consecutiveQuietBlocks = 0;
                         }
                     } else {
@@ -790,7 +888,7 @@ public final class LocalKwsEngine {
                     }
 
                     byte[] pcm = block.pcm;
-                    float[] samples = convertAndNormalizePcmForKws(pcm, kwsAgcGain);
+                    float[] samples = convertAndNormalizePcmForKws(pcm, kwsAgcGain, farFieldSpeaker);
                     int sampleCount = samples.length;
                     stream.acceptWaveform(samples, 16000);
                     fedSamples += sampleCount;
@@ -898,7 +996,7 @@ public final class LocalKwsEngine {
                     public void run() {
                         try {
                             OutputStream os = proc.getOutputStream();
-                            while (running && proc.isAlive()) {
+                            while (running && isProcessAlive(proc)) {
                                 PcmBlock block = pcmQueue.poll(200, TimeUnit.MILLISECONDS);
                                 if (block != null && block.pcm != null) {
                                     os.write(block.pcm);
@@ -1089,10 +1187,15 @@ public final class LocalKwsEngine {
 
     /**
      * Converts raw S16LE PCM bytes to float32 in [-1, 1] and applies gentle KWS-only software
-     * AGC normalization (targeting ~ -20 dBFS, bounded to [1.0x, 3.5x]) so quiet phone mic
-     * capture achieves strong Zipformer wake recall without amplifying uplink ASR noise.
+     * AGC normalization (targeting ~ -20 dBFS, bounded to [1.0x, 3.5x] on phones or [1.0x, 2.2x]
+     * on far-field speakers) while enforcing a strict quiet-floor unity gate so faint cross-room
+     * speech (e.g. -63 dBFS bleed) is never amplified into false wakes.
      */
     public static float[] convertAndNormalizePcmForKws(byte[] pcm16le, float[] gainState) {
+        return convertAndNormalizePcmForKws(pcm16le, gainState, false);
+    }
+
+    public static float[] convertAndNormalizePcmForKws(byte[] pcm16le, float[] gainState, boolean farFieldSpeaker) {
         if (pcm16le == null || pcm16le.length < 2) {
             return new float[0];
         }
@@ -1107,27 +1210,38 @@ public final class LocalKwsEngine {
             sumSq += (double) s * (double) s;
         }
         float rms = (float) Math.sqrt(sumSq / Math.max(1, sampleCount));
+        float maxGain = farFieldSpeaker ? KWS_AGC_FARFIELD_MAX_GAIN : KWS_AGC_MAX_GAIN;
+        float quietFloorRms = farFieldSpeaker ? KWS_AGC_MIN_SPEECH_RMS : KWS_AGC_QUIET_FLOOR_RMS;
         float prevGain = (gainState != null && gainState.length > 0 && gainState[0] >= 1.0f)
-                ? gainState[0] : KWS_AGC_IDLE_FLOOR_GAIN;
+                ? Math.min(gainState[0], maxGain)
+                : KWS_AGC_IDLE_FLOOR_GAIN;
         float nextGain;
+        float applyGain;
         if (rms >= KWS_AGC_MIN_SPEECH_RMS) {
             float desired = KWS_AGC_TARGET_RMS / rms;
             if (desired < 1.0f) {
                 desired = 1.0f;
-            } else if (desired > KWS_AGC_MAX_GAIN) {
-                desired = KWS_AGC_MAX_GAIN;
+            } else if (desired > maxGain) {
+                desired = maxGain;
             }
             nextGain = 0.55f * prevGain + 0.45f * desired;
-        } else {
-            // Gently relax toward warm idle floor so opening syllables start boosted without pumping silence
+            applyGain = nextGain;
+        } else if (rms < quietFloorRms) {
+            // Faint cross-room bleed (e.g. -63 dBFS) or noise floor: NEVER amplify samples;
+            // keep unity gain on output while relaxing state gently toward idle baseline.
             nextGain = 0.90f * prevGain + 0.10f * KWS_AGC_IDLE_FLOOR_GAIN;
+            applyGain = 1.0f;
+        } else {
+            // Borderline quiet band [-50 dBFS, -47 dBFS): gently relax gain, do not boost further.
+            nextGain = 0.90f * prevGain + 0.10f * KWS_AGC_IDLE_FLOOR_GAIN;
+            applyGain = Math.min(nextGain, KWS_AGC_IDLE_FLOOR_GAIN);
         }
         if (gainState != null && gainState.length > 0) {
             gainState[0] = nextGain;
         }
-        if (nextGain > 1.01f) {
+        if (applyGain > 1.01f) {
             for (int i = 0; i < sampleCount; i++) {
-                float boosted = samples[i] * nextGain;
+                float boosted = samples[i] * applyGain;
                 if (boosted > 0.98f) {
                     boosted = 0.98f;
                 } else if (boosted < -0.98f) {
@@ -1162,5 +1276,21 @@ public final class LocalKwsEngine {
             }
         }
         return Math.max(0L, Math.round(maxGap * 1000.0f));
+    }
+
+    /**
+     * API-21-safe equivalent of {@code Process.isAlive()} (which was added in Android API 26).
+     * Avoids {@code NoSuchMethodError} on Android 5.1 (API 22) devices such as Phicomm R1.
+     */
+    public static boolean isProcessAlive(Process proc) {
+        if (proc == null) {
+            return false;
+        }
+        try {
+            proc.exitValue();
+            return false;
+        } catch (IllegalThreadStateException stillRunning) {
+            return true;
+        }
     }
 }

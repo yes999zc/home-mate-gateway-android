@@ -116,7 +116,8 @@ public final class NorthboundSessionTest {
         assertEquals("aec_disabled", MiniJson.getString(echoHealth, "reason", ""));
         Map<String, Object> cfgState = transport.findLastByType("config_state");
         assertNotNull(cfgState, "config_state must be sent on hello_ack");
-        assertEquals(2L, MiniJson.getArray(cfgState, "blocks").size());
+        // A1 (issue #40): the declared config blocks are kws, duplex AND audio_eq.
+        assertEquals(3L, MiniJson.getArray(cfgState, "blocks").size());
         assertNotNull(MiniJson.getArray(cfgState, "capabilities"), "config_state must include capabilities");
         assertNotNull(MiniJson.getObject(cfgState, "block_schemas"), "config_state must include block_schemas");
         assertNotNull(MiniJson.getObject(cfgState, "bounds"), "config_state must include bounds");

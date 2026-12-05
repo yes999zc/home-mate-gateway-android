@@ -20,6 +20,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 
 import homes.mymate.gateway.protocol.MediaPlaybackBufferPolicy;
@@ -138,6 +139,7 @@ public final class AudioEngine {
     private volatile boolean waitingForInitRetry = false;
     private volatile boolean useVoiceCommSource = true;
     private volatile boolean softwareAecEnabled = false;
+    private volatile boolean lowLatencyLanPlayback = false;
     private volatile float uplinkGain = 1.0f;
     private volatile double noiseFloorDbfs = -58.0;
     private volatile EnergyListener energyListener;
@@ -147,6 +149,8 @@ public final class AudioEngine {
     private volatile boolean hardwareAecEnabled = false;
     private volatile boolean hardwareNsEnabled = false;
     private Thread captureThread;
+    /** DEV-ONLY AEC measurement tee; null unless the owner explicitly started the probe. */
+    private volatile homes.mymate.gateway.protocol.AecCaptureTee aecProbeTee = null;
 
     // AudioFocus state (synchronized on focusLock)
     private final Object focusLock = new Object();
@@ -175,10 +179,12 @@ public final class AudioEngine {
         }
     };
 
-    // Concurrent per-taskId playback streams ("voice" and "media")
-    private final ConcurrentHashMap<String, StreamSession> activeStreams = new ConcurrentHashMap<String, StreamSession>();
+    // Concurrent per-taskId playback streams ("voice" and "media").
+    // Declared as ConcurrentMap (not ConcurrentHashMap) so javac emits Map.keySet():Set
+    // instead of Java 8 ConcurrentHashMap.keySet():KeySetView, which crashes Android 5.x/6.x (API 21-23).
+    private final ConcurrentMap<String, StreamSession> activeStreams = new ConcurrentHashMap<String, StreamSession>();
     // TTL-evicted tombstones for early-arriving Stop frames
-    private final ConcurrentHashMap<String, Long> cancelledTaskIds = new ConcurrentHashMap<String, Long>();
+    private final ConcurrentMap<String, Long> cancelledTaskIds = new ConcurrentHashMap<String, Long>();
 
     public AudioEngine(Context context, CaptureCallback callback) {
         this.context = context.getApplicationContext();
@@ -187,6 +193,15 @@ public final class AudioEngine {
 
     public void setEnergyListener(EnergyListener listener) {
         this.energyListener = listener;
+    }
+
+    /** DEV-ONLY: attaches the hardware AEC measurement tee (owner-triggered probe). */
+    public void attachAecProbe(homes.mymate.gateway.protocol.AecCaptureTee tee) {
+        this.aecProbeTee = tee;
+    }
+
+    public homes.mymate.gateway.protocol.AecCaptureTee getAecProbeTee() {
+        return aecProbeTee;
     }
 
     public void configure(boolean useVoiceCommSource, boolean softwareAecEnabled, float uplinkGain) {
@@ -229,6 +244,14 @@ public final class AudioEngine {
             }
         }
         return false;
+    }
+
+    public void setLowLatencyLanPlayback(boolean enabled) {
+        this.lowLatencyLanPlayback = enabled;
+    }
+
+    public boolean isLowLatencyLanPlayback() {
+        return lowLatencyLanPlayback;
     }
 
     public boolean hasActiveVoicePlayback() {
@@ -507,6 +530,12 @@ public final class AudioEngine {
                             el.onLiveAudioEnergy(halfRms, halfRms, false);
                         }
 
+                        homes.mymate.gateway.protocol.AecCaptureTee probeTee = aecProbeTee;
+                        if (probeTee != null && probeTee.isRunning()) {
+                            probeTee.onMainCaptureBlock(block, captureNowMs);
+                            probeTee.maybeAutoStop();
+                        }
+
                         callback.onAudioBlockCaptured(block, kwsBlock, rmsDbfs, noiseFloorDbfs, snrDb,
                                 hardwareAecEnabled || softwareAecEnabled);
                     }
@@ -663,7 +692,8 @@ public final class AudioEngine {
             minBuf = Math.max(4096, (rate * frameBytes) / 10);
         }
 
-        int bufSize = MediaPlaybackBufferPolicy.computeAudioTrackBufferBytes(isMedia, rate, numCh, minBuf);
+        final boolean lowLatencyLan = this.lowLatencyLanPlayback;
+        int bufSize = MediaPlaybackBufferPolicy.computeAudioTrackBufferBytes(isMedia, rate, numCh, minBuf, lowLatencyLan);
 
         AudioAttributes attrs = new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -715,7 +745,7 @@ public final class AudioEngine {
         // Register session BEFORE requesting AudioFocus under focusLock so a concurrently
         // finishing stream's updateFocusAfterStreamChange() can never abandon the new focus.
         final PlaybackStreamDriver.StreamState streamState = new PlaybackStreamDriver.StreamState(
-                taskId, chName, isMedia, rate, numCh, STREAM_QUEUE_CAPACITY, wrapAudioTrack(track));
+                taskId, chName, isMedia, lowLatencyLan, rate, numCh, STREAM_QUEUE_CAPACITY, wrapAudioTrack(track));
         final StreamSession session = new StreamSession(streamState, track);
         synchronized (focusLock) {
             activeStreams.put(taskId, session);
@@ -842,6 +872,10 @@ public final class AudioEngine {
                     byte[] refSlice = (writeStart == 0 && written == chunk.length)
                             ? chunk
                             : java.util.Arrays.copyOfRange(chunk, writeStart, writeStart + written);
+                    homes.mymate.gateway.protocol.AecCaptureTee probeTee = aecProbeTee;
+                    if (probeTee != null && probeTee.isRunning()) {
+                        probeTee.onPlaybackReferenceChunk(refSlice, writeNowMs);
+                    }
                     callback.onPlaybackReferenceChunk(refSlice, effGain, writeNowMs);
                 }
 

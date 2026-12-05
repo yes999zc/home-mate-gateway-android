@@ -1641,6 +1641,131 @@ public final class CoreApiClient {
         return buildModePutBody(duplexRequested, null, wakeAck, wakeArbitration);
     }
 
+    public static String buildDeviceMetaPutBody(String displayName, String room) {
+        Map<String, Object> body = new LinkedHashMap<String, Object>();
+        body.put("name", displayName != null ? displayName.trim() : "");
+        body.put("room", room != null ? room.trim() : "");
+        return MiniJson.stringify(body);
+    }
+
+    private static final class DeviceMetaLookup {
+        final boolean ok;
+        final int httpCode;
+        final String name;
+        final String room;
+
+        DeviceMetaLookup(boolean ok, int httpCode, String name, String room) {
+            this.ok = ok;
+            this.httpCode = httpCode;
+            this.name = name != null ? name : "";
+            this.room = room != null ? room : "";
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static DeviceMetaLookup fetchDeviceMetaEntry(
+            String host,
+            int webPort,
+            String deviceId,
+            String bearerToken) {
+        if (host == null || host.trim().isEmpty() || deviceId == null || deviceId.trim().isEmpty()) {
+            return new DeviceMetaLookup(false, 0, "", "");
+        }
+        try {
+            HttpResult res = httpRequest("GET", host.trim(), webPort, "/api/v0/device-meta", null, bearerToken, 2500);
+            if (res == null || res.code < 200 || res.code >= 300 || res.body == null) {
+                return new DeviceMetaLookup(false, res != null ? res.code : 0, "", "");
+            }
+            Map<String, Object> root = MiniJson.parseObject(res.body);
+            Object metaObj = root.get("meta");
+            if (!(metaObj instanceof Map)) {
+                return new DeviceMetaLookup(false, res.code, "", "");
+            }
+            Object entryObj = ((Map<String, Object>) metaObj).get(deviceId.trim());
+            if (!(entryObj instanceof Map)) {
+                return new DeviceMetaLookup(true, res.code, "", "");
+            }
+            Object nameObj = ((Map<String, Object>) entryObj).get("name");
+            Object roomObj = ((Map<String, Object>) entryObj).get("room");
+            String name = nameObj instanceof String ? ((String) nameObj).trim() : "";
+            String room = roomObj instanceof String ? ((String) roomObj).trim() : "";
+            return new DeviceMetaLookup(true, res.code, name, room);
+        } catch (Throwable ignored) {
+            return new DeviceMetaLookup(false, 0, "", "");
+        }
+    }
+
+    public static String fetchDeviceMetaName(
+            String host,
+            int webPort,
+            String deviceId,
+            String bearerToken) {
+        DeviceMetaLookup lookup = fetchDeviceMetaEntry(host, webPort, deviceId, bearerToken);
+        return lookup.ok ? lookup.name : "";
+    }
+
+    /**
+     * Propagates a device's household {@code room} (and optional {@code displayName}) to Core
+     * {@code PUT /api/v0/device-meta/{id}} so Core enrolls the speaker in PR #320 household wake
+     * arbitration. When {@code displayName == null}, preserves any existing custom name stored on Core,
+     * refuses to issue a destructive PUT if {@code GET /api/v0/device-meta} fails, and short-circuits
+     * cleanly when Core already has the requested room stored.
+     */
+    public static ActionOutcome updateDeviceMetaWithResult(
+            String host,
+            int webPort,
+            String deviceId,
+            String displayName,
+            String room,
+            String bearerToken,
+            String expectedCoreId) {
+        if (host == null || host.trim().isEmpty() || deviceId == null || deviceId.trim().isEmpty()) {
+            return ActionOutcome.failure(0);
+        }
+        String cleanHost = host.trim();
+        String cleanDev = deviceId.trim();
+        String cleanRoom = room != null ? room.trim() : "";
+        if (!verifyCoreIdentityForToken(cleanHost, webPort, expectedCoreId, 1500)) {
+            return ActionOutcome.failure(0);
+        }
+        try {
+            String effectiveName;
+            if (displayName != null) {
+                effectiveName = displayName.trim();
+            } else {
+                DeviceMetaLookup lookup = fetchDeviceMetaEntry(cleanHost, webPort, cleanDev, bearerToken);
+                if (!lookup.ok) {
+                    return ActionOutcome.failure(lookup.httpCode);
+                }
+                if (lookup.room.equals(cleanRoom)) {
+                    return ActionOutcome.success(lookup.httpCode);
+                }
+                effectiveName = lookup.name;
+            }
+            String encDev = encodePathSegment(cleanDev);
+            HttpResult res = httpRequest(
+                    "PUT",
+                    cleanHost,
+                    webPort,
+                    "/api/v0/device-meta/" + encDev,
+                    buildDeviceMetaPutBody(effectiveName, cleanRoom),
+                    bearerToken,
+                    3000);
+            if (res == null || res.code < 200 || res.code >= 300) {
+                return ActionOutcome.failure(res != null ? res.code : 0);
+            }
+            if (res.body != null && !res.body.trim().isEmpty()) {
+                Map<String, Object> obj = MiniJson.parseObject(res.body);
+                if (obj.containsKey("error") && obj.get("error") != null) {
+                    return ActionOutcome.failure(res.code);
+                }
+            }
+            return ActionOutcome.success(res.code);
+        } catch (Throwable ignored) {
+            return ActionOutcome.failure(0);
+        }
+    }
+
     public static final class ChatReply {
         public final boolean ok;
         public final boolean authRequired;

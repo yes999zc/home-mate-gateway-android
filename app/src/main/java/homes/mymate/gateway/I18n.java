@@ -261,6 +261,14 @@ public final class I18n {
         put("pet_toast_hidden", "悬浮小瑞已关闭，可在设置或通知栏重新开启", "Xiao Rui closed — reopen in Settings or notification");
         put("pet_bubble_listening", "我在听...", "Listening...");
         put("pet_bubble_thinking", "思考中...", "Thinking...");
+        put("settings_r1_title", "斐讯 R1 专属硬件控制", "Phicomm R1 Hardware");
+        put("settings_r1_ambient", "原厂氛围灯", "Stock Ambient Light");
+        put("settings_r1_reactive", "音乐律动氛围灯效", "Audio-Reactive Music Light");
+        put("settings_r1_sound_fx", "原厂 DSP 音效", "Stock DSP Sound Effect");
+        put("settings_r1_eq", "哈曼声学 EQ 预设", "Harman EQ Preset");
+        put("settings_r1_ext_media", "蓝牙 / DLNA / AirPlay 无线音箱", "Bluetooth / DLNA / AirPlay Cast");
+        put("settings_r1_ext_status", "投送状态", "Cast Status");
+        put("settings_r1_keys_hint", "顶键：单击打断 · 双击氛围灯 · 三击蓝牙/DLNA/AirPlay · 长按静音", "Top key: 1x Stop/Wake · 2x Light · 3x BT/DLNA/AirPlay · Hold Mute");
     }
 
     private static void put(String key, String zh, String en) {

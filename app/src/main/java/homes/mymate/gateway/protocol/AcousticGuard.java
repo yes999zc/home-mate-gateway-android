@@ -185,6 +185,16 @@ public final class AcousticGuard {
         return this.lastRefDbfs > -35.0 && residualDb < -15.0;
     }
 
+    /** Latest smoothed, output-gain-scaled playback reference level (for the retreat guard). */
+    public synchronized double currentRefDbfs() {
+        return lastRefDbfs;
+    }
+
+    /** {@code true} when the reference level was updated within the last 300 ms. */
+    public synchronized boolean isReferenceFresh(long nowMs) {
+        return this.lastRefUpdatedMs > 0L && (nowMs - this.lastRefUpdatedMs) <= 300L;
+    }
+
     /**
      * Evaluate the per-block full-duplex S2S uplink echo gate.
      *

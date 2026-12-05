@@ -247,6 +247,7 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
     private static final int PENDING_LAN_SCAN_DIALOG = 1;
     private static final int PENDING_LAN_SCAN_ROOMS = 2;
     private int pendingLanScanAction = PENDING_LAN_SCAN_NONE;
+    private Intent pendingControlIntent = null;
 
     private final ServiceConnection serviceConnection = new ServiceConnection() {
         @Override
@@ -257,6 +258,11 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
             gatewayService.setUiTelemetryListener(MainActivity.this);
             gatewayService.setLiveEnergyListener(liveEnergyListener);
             gatewayService.ensureCaptureRunningIfPermitted();
+            Intent queuedIntent = pendingControlIntent;
+            pendingControlIntent = null;
+            if (queuedIntent != null) {
+                handlePrivilegedLocalIntent(queuedIntent);
+            }
             if (gatewayService.isR1HardwareDetected()
                     && deviceProfile != null
                     && !deviceProfile.isHeadless
@@ -299,6 +305,118 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
         rebuildFullUi();
         requestRuntimePermissionsIfNeeded();
         startAndBindGatewayService();
+        handlePrivilegedLocalIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handlePrivilegedLocalIntent(intent);
+    }
+
+    private void handlePrivilegedLocalIntent(Intent intent) {
+        if (intent == null || intent.getAction() == null) {
+            return;
+        }
+        String action = intent.getAction();
+        boolean isProvision = homes.mymate.gateway.protocol.LocalProvisioningPolicy.ACTION_LOCAL_PROVISION.equals(action);
+        boolean isR1Control = homes.mymate.gateway.protocol.LocalProvisioningPolicy.ACTION_R1_CONTROL.equals(action);
+        if (!isProvision && !isR1Control) {
+            return;
+        }
+        if (gatewayService == null) {
+            pendingControlIntent = new Intent(intent);
+            return;
+        }
+        String intentNonce = intent.getStringExtra("provision_nonce");
+        String globalNonce = null;
+        try {
+            globalNonce = Settings.Global.getString(
+                    getContentResolver(),
+                    homes.mymate.gateway.protocol.LocalProvisioningPolicy.GLOBAL_SETTING_NONCE);
+        } catch (Throwable ignored) {
+        }
+
+        if (isProvision) {
+            Boolean amb = intent.hasExtra("r1_ambient_light")
+                    ? Boolean.valueOf(intent.getBooleanExtra("r1_ambient_light", true)) : null;
+            Boolean react = intent.hasExtra("r1_audio_reactive")
+                    ? Boolean.valueOf(intent.getBooleanExtra("r1_audio_reactive", true)) : null;
+            Boolean sfx = intent.hasExtra("r1_stock_sound_effect")
+                    ? Boolean.valueOf(intent.getBooleanExtra("r1_stock_sound_effect", true)) : null;
+            Boolean ext = intent.hasExtra("r1_external_standby")
+                    ? Boolean.valueOf(intent.getBooleanExtra("r1_external_standby", false)) : null;
+            Boolean gwVad = intent.hasExtra("gateway_vad")
+                    ? Boolean.valueOf(intent.getBooleanExtra("gateway_vad", true)) : null;
+            homes.mymate.gateway.protocol.LocalProvisioningPolicy.ProvisionRequest req =
+                    homes.mymate.gateway.protocol.LocalProvisioningPolicy.validateRequest(
+                            intentNonce,
+                            globalNonce,
+                            intent.getStringExtra("core_host"),
+                            intent.getIntExtra("gateway_port", 8932),
+                            intent.getIntExtra("web_port", 8930),
+                            intent.getStringExtra("bearer_token"),
+                            intent.getStringExtra("room"),
+                            intent.getStringExtra("device_id"),
+                            intent.getStringExtra("lang"),
+                            intent.getStringExtra("profile"),
+                            amb,
+                            react,
+                            sfx,
+                            ext,
+                            intent.getStringExtra("r1_eq_preset"),
+                            gwVad,
+                            intent.getStringExtra("gateway_vad_mode"));
+            if (!req.valid) {
+                android.util.Log.w("HomeMateProvision", "Rejected local provisioning intent: " + req.errorReason);
+                return;
+            }
+            gatewayService.applyLocalProvisioning(req);
+            android.util.Log.i("HomeMateProvision", "Local provisioning applied successfully for host=" + req.coreHost
+                    + " room=" + config.getRoomName() + " dev=" + config.getDeviceId()
+                    + " vad_enabled=" + config.isGatewayVadEnabled()
+                    + " vad_mode=" + config.getGatewayVadMode());
+            rebuildFullUi();
+            scheduleUiRefresh();
+            return;
+        }
+
+        if (!homes.mymate.gateway.protocol.LocalProvisioningPolicy.verifyPrivilegedNonce(intentNonce, globalNonce)) {
+            android.util.Log.w("HomeMateR1Control", "Rejected local R1 control intent: invalid_or_missing_nonce");
+            return;
+        }
+        if (intent.hasExtra("ambient_light")) {
+            gatewayService.setR1AmbientLightEnabled(intent.getBooleanExtra("ambient_light", true));
+        }
+        if (intent.hasExtra("audio_reactive")) {
+            gatewayService.setR1AudioReactiveLightEnabled(intent.getBooleanExtra("audio_reactive", true));
+        }
+        if (intent.hasExtra("stock_sound_effect")) {
+            gatewayService.setR1StockSoundEffectEnabled(intent.getBooleanExtra("stock_sound_effect", true));
+        }
+        if (intent.hasExtra("eq_preset")) {
+            gatewayService.setR1EqPresetId(intent.getStringExtra("eq_preset"));
+        }
+        if (intent.hasExtra("external_media")) {
+            gatewayService.setR1ExternalMediaEnabled(intent.getBooleanExtra("external_media", false));
+        }
+        if (intent.hasExtra("aec_probe")) {
+            // DEV-ONLY hardware AEC measurement tee (issue #40): --aec-probe on|off.
+            boolean probeOn = intent.getBooleanExtra("aec_probe", false);
+            if (probeOn) {
+                gatewayService.startAecProbe();
+            } else {
+                gatewayService.stopAecProbe("owner_request");
+            }
+        }
+        android.util.Log.i("HomeMateR1Control", "Applied R1 control: adapter=" + gatewayService.getHardwareAdapterName()
+                + " ambient=" + gatewayService.isR1AmbientLightEnabled()
+                + " reactive=" + gatewayService.isR1AudioReactiveLightEnabled()
+                + " sfx=" + gatewayService.isR1StockSoundEffectEnabled()
+                + " eq=" + gatewayService.getR1EqPresetId()
+                + " ext=" + gatewayService.getR1ExternalMediaStatus());
+        scheduleUiRefresh();
     }
 
     @Override
@@ -3823,6 +3941,100 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
         acCard.addView(advContainer);
         body.addView(acCard);
 
+        // 3b. Phicomm R1 Hardware Controls (only shown when R1 msgcenter hardware is detected)
+        if (gatewayService != null && gatewayService.isR1HardwareDetected()) {
+            body.addView(UiTheme.sectionHeading(this, theme, tr("settings_r1_title")));
+            LinearLayout r1Card = UiTheme.insetGroupCard(this, theme, 16, 10);
+
+            addSwitchRow(r1Card, tr("settings_r1_ambient"), gatewayService.isR1AmbientLightEnabled(),
+                    new CompoundButton.OnCheckedChangeListener() {
+                        @Override
+                        public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                            if (gatewayService != null) {
+                                gatewayService.setR1AmbientLightEnabled(isChecked);
+                            }
+                        }
+                    });
+            r1Card.addView(UiTheme.hairlineDivider(this, theme));
+
+            addSwitchRow(r1Card, tr("settings_r1_reactive"), gatewayService.isR1AudioReactiveLightEnabled(),
+                    new CompoundButton.OnCheckedChangeListener() {
+                        @Override
+                        public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                            if (gatewayService != null) {
+                                gatewayService.setR1AudioReactiveLightEnabled(isChecked);
+                            }
+                        }
+                    });
+            r1Card.addView(UiTheme.hairlineDivider(this, theme));
+
+            addSwitchRow(r1Card, tr("settings_r1_sound_fx"), gatewayService.isR1StockSoundEffectEnabled(),
+                    new CompoundButton.OnCheckedChangeListener() {
+                        @Override
+                        public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                            if (gatewayService != null) {
+                                gatewayService.setR1StockSoundEffectEnabled(isChecked);
+                            }
+                        }
+                    });
+            r1Card.addView(UiTheme.hairlineDivider(this, theme));
+
+            final homes.mymate.gateway.device.r1.R1LightingMath.EqPreset[] eqPresets =
+                    homes.mymate.gateway.device.r1.R1LightingMath.EqPreset.values();
+            final String curEqId = gatewayService.getR1EqPresetId();
+            final homes.mymate.gateway.device.r1.R1LightingMath.EqPreset curPreset =
+                    homes.mymate.gateway.device.r1.R1LightingMath.EqPreset.fromId(curEqId);
+            String eqLabel = I18n.LANG_EN.equalsIgnoreCase(lang()) ? curPreset.labelEn : curPreset.labelZh;
+            r1Card.addView(buildSettingActionRow(
+                    tr("settings_r1_eq"),
+                    eqLabel,
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            String[] labels = new String[eqPresets.length];
+                            for (int i = 0; i < eqPresets.length; i++) {
+                                labels[i] = I18n.LANG_EN.equalsIgnoreCase(lang())
+                                        ? eqPresets[i].labelEn : eqPresets[i].labelZh;
+                            }
+                            showTrackedDialog(UiTheme.dialog(MainActivity.this, theme)
+                                    .setTitle(tr("settings_r1_eq"))
+                                    .setItems(labels, new DialogInterface.OnClickListener() {
+                                        @Override
+                                        public void onClick(DialogInterface dialog, int which) {
+                                            if (gatewayService != null && which >= 0 && which < eqPresets.length) {
+                                                gatewayService.setR1EqPresetId(eqPresets[which].id);
+                                                rebuildFullUi();
+                                                scheduleUiRefresh();
+                                            }
+                                        }
+                                    })
+                                    .create());
+                        }
+                    }));
+            r1Card.addView(UiTheme.hairlineDivider(this, theme));
+
+            addSwitchRow(r1Card, tr("settings_r1_ext_media"), gatewayService.isR1ExternalMediaActive(),
+                    new CompoundButton.OnCheckedChangeListener() {
+                        @Override
+                        public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                            if (gatewayService != null) {
+                                gatewayService.setR1ExternalMediaEnabled(isChecked);
+                            }
+                        }
+                    });
+
+            TextView tvR1Hint = new TextView(this);
+            tvR1Hint.setText(tr("settings_r1_ext_status") + ": " + gatewayService.getR1ExternalMediaStatus()
+                    + "\n" + tr("settings_r1_keys_hint"));
+            tvR1Hint.setTextColor(theme.textSecondary);
+            tvR1Hint.setTextSize(12);
+            LinearLayout.LayoutParams r1HintLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            r1HintLp.topMargin = dp(8);
+            r1Card.addView(tvR1Hint, r1HintLp);
+            body.addView(r1Card);
+        }
+
         // 4. Background Keep-Alive, Kiosk Home Mode & In-App Update
         body.addView(UiTheme.sectionHeading(this, theme, tr("settings_system_title")));
         LinearLayout sysCard = UiTheme.insetGroupCard(this, theme, 16, 10);
@@ -4391,7 +4603,10 @@ public final class MainActivity extends Activity implements GatewayService.UiTel
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         config.saveIdentity(etId.getText().toString().trim(), etRoom.getText().toString().trim());
-                        if (gatewayService != null) gatewayService.reloadConfigAndReconnect();
+                        if (gatewayService != null) {
+                            gatewayService.requestCoreRoomSync();
+                            gatewayService.reloadConfigAndReconnect();
+                        }
                         rebuildFullUi();
                         scheduleUiRefresh();
                     }
