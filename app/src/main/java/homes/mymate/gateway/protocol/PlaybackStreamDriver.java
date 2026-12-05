@@ -71,6 +71,7 @@ public final class PlaybackStreamDriver {
         public final String taskId;
         public final String channel;
         public final boolean isMedia;
+        public final boolean lowLatencyLan;
         public final int sampleRate;
         public final int channels;
         public final TrackHandle track;
@@ -94,9 +95,22 @@ public final class PlaybackStreamDriver {
                 int channels,
                 int queueCapacity,
                 TrackHandle track) {
+            this(taskId, channel, isMedia, false, sampleRate, channels, queueCapacity, track);
+        }
+
+        public StreamState(
+                String taskId,
+                String channel,
+                boolean isMedia,
+                boolean lowLatencyLan,
+                int sampleRate,
+                int channels,
+                int queueCapacity,
+                TrackHandle track) {
             this.taskId = taskId;
             this.channel = channel;
             this.isMedia = isMedia;
+            this.lowLatencyLan = lowLatencyLan;
             this.sampleRate = sampleRate > 0 ? sampleRate : 16000;
             this.channels = channels >= 2 ? 2 : 1;
             this.chunkQueue = new ArrayBlockingQueue<byte[]>(Math.max(8, queueCapacity));
@@ -175,10 +189,10 @@ public final class PlaybackStreamDriver {
         boolean measuredHwDelay = false;
         boolean trackStarted = !state.isMedia;
         final int mediaPrebufferTargetBytes = state.isMedia
-                ? MediaPlaybackBufferPolicy.computeMediaPrebufferBytes(state.sampleRate, state.channels)
+                ? MediaPlaybackBufferPolicy.computeMediaPrebufferBytes(state.sampleRate, state.channels, state.lowLatencyLan)
                 : 0;
         final int mediaRebufferTargetBytes = state.isMedia
-                ? MediaPlaybackBufferPolicy.computeMediaRebufferBytes(state.sampleRate, state.channels)
+                ? MediaPlaybackBufferPolicy.computeMediaRebufferBytes(state.sampleRate, state.channels, state.lowLatencyLan)
                 : 0;
         final ArrayList<byte[]> prebuffer = state.isMedia ? new ArrayList<byte[]>(16) : null;
         long prebufferedBytes = 0L;
@@ -200,7 +214,7 @@ public final class PlaybackStreamDriver {
                                 ? (clock.currentTimeMillis() - firstPrebufferChunkWallMs)
                                 : 0L;
                         if (MediaPlaybackBufferPolicy.shouldFlushMediaPrebuffer(
-                                prebufferedBytes, mediaPrebufferTargetBytes, eosNow, elapsedMs)) {
+                                prebufferedBytes, mediaPrebufferTargetBytes, eosNow, elapsedMs, state.lowLatencyLan)) {
                             if (prebufferedBytes > 0L) {
                                 if (!startMediaTrackAndFlushPrebuffer(
                                         state, prebuffer, writeState, callbacks, clock, writeStallMs, zeroWriteSleepMs)) {
@@ -227,7 +241,7 @@ public final class PlaybackStreamDriver {
                                 ? (clock.currentTimeMillis() - rebufferStartWallMs)
                                 : 0L;
                         if (MediaPlaybackBufferPolicy.shouldFlushMediaRebuffer(
-                                rebufferedBytes, mediaRebufferTargetBytes, eosNow, elapsedMs)) {
+                                rebufferedBytes, mediaRebufferTargetBytes, eosNow, elapsedMs, state.lowLatencyLan)) {
                             if (rebufferedBytes > 0L) {
                                 if (!startMediaTrackAndFlushPrebuffer(
                                         state, prebuffer, writeState, callbacks, clock, writeStallMs, zeroWriteSleepMs)) {
@@ -317,7 +331,7 @@ public final class PlaybackStreamDriver {
                     prebufferedBytes += chunk.length;
                     long elapsedMs = clock.currentTimeMillis() - firstPrebufferChunkWallMs;
                     if (MediaPlaybackBufferPolicy.shouldFlushMediaPrebuffer(
-                            prebufferedBytes, mediaPrebufferTargetBytes, state.eosReceived, elapsedMs)) {
+                            prebufferedBytes, mediaPrebufferTargetBytes, state.eosReceived, elapsedMs, state.lowLatencyLan)) {
                         if (!startMediaTrackAndFlushPrebuffer(
                                 state, prebuffer, writeState, callbacks, clock, writeStallMs, zeroWriteSleepMs)) {
                             break;
@@ -338,7 +352,7 @@ public final class PlaybackStreamDriver {
                     rebufferedBytes += chunk.length;
                     long elapsedMs = clock.currentTimeMillis() - rebufferStartWallMs;
                     if (MediaPlaybackBufferPolicy.shouldFlushMediaRebuffer(
-                            rebufferedBytes, mediaRebufferTargetBytes, state.eosReceived, elapsedMs)) {
+                            rebufferedBytes, mediaRebufferTargetBytes, state.eosReceived, elapsedMs, state.lowLatencyLan)) {
                         if (!startMediaTrackAndFlushPrebuffer(
                                 state, prebuffer, writeState, callbacks, clock, writeStallMs, zeroWriteSleepMs)) {
                             break;
@@ -458,6 +472,7 @@ public final class PlaybackStreamDriver {
                     try {
                         state.track.pause();
                         state.track.flush();
+                        state.track.stop();
                     } catch (Throwable ignored) {
                     }
                 } else {

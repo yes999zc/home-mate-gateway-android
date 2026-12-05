@@ -41,7 +41,7 @@ public final class NorthboundSession {
 
     public static final int PROTOCOL_V2 = 2;
     public static final int MIN_PROTOCOL = 0;
-    public static final String GATEWAY_VERSION = "2.5.0";
+    public static final String GATEWAY_VERSION = "2.6.0";
     public static final String GATEWAY_NAME = "home-mate-gateway-android " + GATEWAY_VERSION;
     public static final String PROFILE_VERSION = "android-v2";
     public static final String AUDIO_PROFILE = "android_farfield_v1";
@@ -49,6 +49,16 @@ public final class NorthboundSession {
     private static final long PRESENCE_COALESCE_INTERVAL_MS = 500L;
     public static final int IDLE_PREROLL_CAPACITY_BLOCKS = 24;  // 1.92s @ 80ms/block
     public static final int WAKE_PREROLL_FLUSH_BLOCKS = 15;     // 1.20s default preroll on wake (preserves full wake phrase + lead-in + onset)
+    /** Approximate ring-block spacing used to reconstruct per-block wall clocks at flush time. */
+    private static final long PREROLL_BLOCK_APPROX_MS = 80L;
+    /**
+     * Hard total wall-clock budget for synchronous preroll Silero VAD backfill on wake/resume
+     * flush. Prevents slow 32-bit CPUs (e.g. RK3229 R1) from stalling {@code keyword} emission
+     * past the 320 ms multi-room arbitration window; any remaining blocks cleanly keep
+     * {@code vad_speech=null} (Core energy fallback) while post-wake live blocks continue
+     * running neural VAD on the capture thread.
+     */
+    public static final long PREROLL_VAD_BACKFILL_BUDGET_MS = 50L;
     public static final int WAKE_PREROLL_MIN_BLOCKS = 12;       // 960ms minimum wake preroll flush
     public static final int WAKE_PREROLL_MAX_BLOCKS = 20;       // 1.60s maximum wake preroll flush
     private static final long WAKE_UPLINK_GRACE_MS = 12_000L;
@@ -73,6 +83,35 @@ public final class NorthboundSession {
         }
     }
 
+    /**
+     * What the device actually did with a Core {@code audio_eq} curve ({@link AudioEqPolicy}).
+     * {@code activeValues} is the state Core stores and shows: it must describe the rendering
+     * truthfully ({@code off} &rarr; passthrough; a Core voicing the Android platform EQ cannot
+     * reproduce &rarr; the device's own preset with {@code bands_rendered:false}), never an echo
+     * of the request.
+     */
+    public static final class AudioEqApplyResult {
+        public final boolean applied;
+        public final String errorCode;
+        public final String detail;
+        public final Map<String, Object> activeValues;
+
+        public AudioEqApplyResult(
+                boolean applied,
+                String errorCode,
+                String detail,
+                Map<String, Object> activeValues) {
+            this.applied = applied;
+            this.errorCode = errorCode;
+            this.detail = detail;
+            this.activeValues = activeValues;
+        }
+
+        public static AudioEqApplyResult failure(String errorCode, String detail) {
+            return new AudioEqApplyResult(false, errorCode, detail, null);
+        }
+    }
+
     public interface Listener {
         void onHelloAck(long generation, int negotiatedProtocol);
         void onHelloRejected(String reason, int minProtocol, int maxProtocol);
@@ -80,6 +119,7 @@ public final class NorthboundSession {
         void onAssistantStateChanged(String state);
         double onVolumeChanged(double volume, String taskId);
         void onMuteChanged(boolean muted, String source);
+        void onBluetoothSetRequested(boolean enabled, String taskId);
         void onModeChanged(String duplexMode, boolean lowLatency);
         void onPlayWav(String taskId, String channel, byte[] wavBytes);
         void onPlayStreamBegin(String taskId, String channel, int sampleRate, int channels, String format);
@@ -88,6 +128,19 @@ public final class NorthboundSession {
         StopPlaybackResult onStopPlayback(String taskId, boolean flush, String reason);
         void onKwsConfigUpdated(double threshold, double score, List<String> keywords);
         void onConfigBlockApplied(String block, Map<String, Object> values);
+        /**
+         * Apply a Core output-tone curve through the device's sound pipeline (legacy
+         * {@code audio_eq} frame and v2 {@code config_apply(block=audio_eq)}). Must be honest:
+         * {@code null}/failed when the curve cannot be applied, and the returned
+         * {@code activeValues} describe what is REALLY rendered ({@link AudioEqPolicy}).
+         */
+        AudioEqApplyResult onAudioEqRequested(String curve, List<Object> bands, String source);
+        /**
+         * Core {@code ota_upgrade} command (OTA self-install lane; Core gates on the
+         * {@code ota_self_install} capability). Raw frame values as sent; the OTA manager owns
+         * validation and all {@code ota_progress} reporting — the session never emits it itself.
+         */
+        void onOtaUpgradeRequested(String url, String sha256Hex, long versionCode);
         void onProtocolFrameLog(String direction, String frameType, String rawJson);
     }
 
@@ -99,6 +152,7 @@ public final class NorthboundSession {
         @Override public void onAssistantStateChanged(String state) {}
         @Override public double onVolumeChanged(double volume, String taskId) { return volume; }
         @Override public void onMuteChanged(boolean muted, String source) {}
+        @Override public void onBluetoothSetRequested(boolean enabled, String taskId) {}
         @Override public void onModeChanged(String duplexMode, boolean lowLatency) {}
         @Override public void onPlayWav(String taskId, String channel, byte[] wavBytes) {}
         @Override public void onPlayStreamBegin(String taskId, String channel, int sampleRate, int channels, String format) {}
@@ -107,6 +161,10 @@ public final class NorthboundSession {
         @Override public StopPlaybackResult onStopPlayback(String taskId, boolean flush, String reason) { return null; }
         @Override public void onKwsConfigUpdated(double threshold, double score, List<String> keywords) {}
         @Override public void onConfigBlockApplied(String block, Map<String, Object> values) {}
+        @Override public AudioEqApplyResult onAudioEqRequested(String curve, List<Object> bands, String source) {
+            return AudioEqApplyResult.failure("audio_eq_unsupported", "no device sound pipeline attached");
+        }
+        @Override public void onOtaUpgradeRequested(String url, String sha256Hex, long versionCode) {}
         @Override public void onProtocolFrameLog(String direction, String frameType, String rawJson) {}
     }
 
@@ -129,6 +187,7 @@ public final class NorthboundSession {
     private volatile long generation = 0;
     private volatile int negotiatedProtocol = PROTOCOL_V2;
     private volatile long clockOffsetMs = 0;
+    private volatile SntpClockSync sntpClockSync = null;
     private volatile long stateRevision = 1;
     private volatile boolean aecActive = false;
     private volatile int aecTailMs = 0;
@@ -139,18 +198,50 @@ public final class NorthboundSession {
         final byte[] pcm;
         final double rmsDbfs;
         final double noiseFloorDbfs;
+        /**
+         * Block-aligned gateway VAD decision for THIS block ({@code null} = none: the field is
+         * omitted on the wire and Core falls back to energy for this block). Carried through the
+         * ring so a block flushed after a KWS trigger describes its own PCM, not the newest block.
+         */
+        final Boolean vadSpeech;
 
         PrerollBlock(byte[] pcm, double rmsDbfs, double noiseFloorDbfs) {
+            this(pcm, rmsDbfs, noiseFloorDbfs, null);
+        }
+
+        PrerollBlock(byte[] pcm, double rmsDbfs, double noiseFloorDbfs, Boolean vadSpeech) {
             this.pcm = pcm;
             this.rmsDbfs = rmsDbfs;
             this.noiseFloorDbfs = noiseFloorDbfs;
+            this.vadSpeech = vadSpeech;
         }
     }
 
     private volatile boolean localOfflineKwsReady = false;
     private volatile boolean prerollFlushInProgress = false;
     private volatile long uplinkOpenUntilMs = 0L;
+    private volatile long prerollVadBackfillBudgetMs = PREROLL_VAD_BACKFILL_BUDGET_MS;
     private final java.util.ArrayDeque<PrerollBlock> idlePrerollRing = new java.util.ArrayDeque<PrerollBlock>(IDLE_PREROLL_CAPACITY_BLOCKS);
+    /**
+     * {@code gateway_vad} capability: set once the Silero model is verified AND the engine is
+     * published. Advertised in the next Hello (every reconnect), so a first connection made
+     * before the model finished loading honestly says nothing yet.
+     */
+    private volatile boolean gatewayVadAdvertised = false;
+    /**
+     * {@code ota_self_install} Hello capability: set once the OTA self-install manager is
+     * attached (dispatch through the device's own loopback adbd). Core gates {@code
+     * ota_upgrade} commands on this capability, mirroring the {@code gateway_vad} pattern.
+     */
+    private volatile boolean otaSelfInstallAdvertised = false;
+    /**
+     * Contract v0.36: machine-readable gateway package versionCode reported in the Hello
+     * ({@code gateway_version_code}, additive optional integer). Core parses it with
+     * {@code as_u64()} and reads it back on the post-install reconnect to derive OTA "done"
+     * — the gateway never sends a done frame. {@code null} = not reported (the field is
+     * omitted and Core treats it as null, matching older gateways).
+     */
+    private volatile Integer gatewayVersionCode;
 
     // Microphone session state
     private volatile boolean micCapturing = false;
@@ -168,11 +259,22 @@ public final class NorthboundSession {
     private volatile String duplexMode = "half";
     private volatile boolean lowLatency = false;
     private volatile String assistantState = "idle";
+    private volatile boolean bluetoothSinkSupported = false;
+    private volatile boolean bluetoothEnabled = false;
+    private volatile boolean bluetoothConnected = false;
+    private volatile String bluetoothPeerName = "";
+    private volatile boolean bluetoothDiscoverable = false;
     private volatile double kwsThreshold = 0.22;
     private volatile double kwsScore = 3.00;
     private volatile boolean mobileKwsGuardEnabled = true;
     private volatile String kwsLoadedHash = "a1b2c3d4e5f60718";
     private volatile String kwsIntentsHash = "f0e1d2c3b4a59687";
+    /**
+     * Deployed word&rarr;intent map (Contract v0.33 {@code KwsDeploy.intents}). Empty when the
+     * connected Core deploys none (older Core): hits then carry no {@code class} and the gateway
+     * treats non-retreat words as wakes pending Core's explicit answer.
+     */
+    private volatile Map<String, String> kwsIntents = java.util.Collections.emptyMap();
     private final List<String> wakeKeywords = new ArrayList<String>(Arrays.asList("你好小瑞"));
     private final List<String> retreatKeywords = new ArrayList<String>(LocalKwsEngine.DEFAULT_RETREAT_WORDS);
 
@@ -205,6 +307,12 @@ public final class NorthboundSession {
     private final Map<String, String> blockOperationIds = new LinkedHashMap<String, String>();
     private final Map<String, String> blockActiveHashes = new LinkedHashMap<String, String>();
     private volatile LocalKwsEngine localKwsEngine = null;
+    private volatile LocalVadEngine localVadEngine = null;
+
+    /** Attaches the gateway VAD engine (facts in hello once {@code setGatewayVadAdvertised}). */
+    public void attachLocalVadEngine(LocalVadEngine engine) {
+        this.localVadEngine = engine;
+    }
 
     public void attachLocalKwsEngine(LocalKwsEngine engine) {
         this.localKwsEngine = engine;
@@ -295,6 +403,18 @@ public final class NorthboundSession {
         blockDataEpochs.put("duplex", Long.valueOf(0L));
         blockOperationIds.put("duplex", "boot-duplex");
         blockActiveHashes.put("duplex", computeBlockHash("duplex", duplex));
+
+        // audio_eq (Contract v2): declared so Core can push its output tone. Fresh never-applied
+        // state: generation 0 / epoch 0, empty curve until Core applies one (the device's own
+        // bootstrap preset is reported in active_values once the first apply arrives).
+        Map<String, Object> eq = new LinkedHashMap<String, Object>();
+        eq.put("curve", "");
+        eq.put("bands", new ArrayList<Object>());
+        configBlocks.put("audio_eq", eq);
+        blockGenerations.put("audio_eq", Long.valueOf(0L));
+        blockDataEpochs.put("audio_eq", Long.valueOf(0L));
+        blockOperationIds.put("audio_eq", "boot-audio_eq");
+        blockActiveHashes.put("audio_eq", computeBlockHash("audio_eq", eq));
     }
 
     /**
@@ -353,9 +473,6 @@ public final class NorthboundSession {
                     this.stateRevision = rev;
                 }
                 String savedDuplex = MiniJson.getString(root, "duplex_mode", this.duplexMode);
-                if ("half".equalsIgnoreCase(savedDuplex) || "full".equalsIgnoreCase(savedDuplex)) {
-                    this.duplexMode = savedDuplex.toLowerCase(Locale.US);
-                }
                 this.lowLatency = MiniJson.getBoolean(root, "low_latency", this.lowLatency);
                 double savedThr = MiniJson.getDouble(root, "kws_threshold", this.kwsThreshold);
                 if (savedThr > 0.0 && savedThr <= 1.0) {
@@ -424,18 +541,12 @@ public final class NorthboundSession {
                     }
                 }
 
-                // Keep top-level mirrors consistent with restored block maps
-                Map<String, Object> dupBlock = configBlocks.get("duplex");
-                if (dupBlock != null) {
-                    String bMode = MiniJson.getString(dupBlock, "duplex_requested",
-                            MiniJson.getString(dupBlock, "mode", this.duplexMode));
-                    if ("half".equalsIgnoreCase(bMode) || "full".equalsIgnoreCase(bMode)) {
-                        this.duplexMode = bMode.toLowerCase(Locale.US);
-                    }
-                    dupBlock.put("duplex_requested", this.duplexMode);
-                    dupBlock.put("mode", this.duplexMode);
-                    dupBlock.put("low_latency", Boolean.valueOf(this.lowLatency));
-                }
+                // Single writer: the top-level saved duplex_mode is the mode that was actually
+                // RUNNING at export time; the block view (duplex_requested/mode/hash) is always
+                // re-derived from it. Restoring the stale block field first (2.5.1 behaviour)
+                // booted a device that had gone full via mode_set back into half until Core
+                // re-projected the mode.
+                applyDuplexModeLocked(savedDuplex, null);
                 Map<String, Object> kwsBlock = configBlocks.get("kws");
                 if (kwsBlock != null) {
                     kwsBlock.put("threshold", Double.valueOf(this.kwsThreshold));
@@ -448,6 +559,50 @@ public final class NorthboundSession {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    /**
+     * The ONE duplex-state writer (Android issue {@code #40}, single-writer fix).
+     *
+     * <p>Before this method there were two independent writers with different field sets: the
+     * {@code mode_set} path set {@code duplexMode} unvalidated and updated only the block's
+     * {@code mode} field (never {@code duplex_requested}, never the active hash), while
+     * {@code config_apply(block=duplex)} set all block fields plus the hash. Core drives duplex
+     * through {@code mode_set} (management API, S2S start/stop, config-restore reprojection), so
+     * after {@code mode_set full} the config block still said {@code duplex_requested:"half"}
+     * with a hash that no longer matched {@code active_values} — and a restart restored the
+     * stale block field over the top-level saved mode.
+     *
+     * <p>Every path (mode_set, config_apply, restore) now requests through here: the value is
+     * validated, {@code duplexMode} is written once, ALL block fields are rewritten, and the
+     * block active hash is recomputed. Callers must hold {@link #stateLock}.
+     *
+     * @param rawMode     requested duplex value ({@code "half"} / {@code "full"}, trimmed,
+     *                    case-insensitive)
+     * @param lowLatency  {@code null} = leave unchanged; otherwise the new low-latency flag
+     * @return normalized mode, or {@code null} when {@code rawMode} is invalid (caller reports
+     *         the failure; nothing was written)
+     */
+    private String applyDuplexModeLocked(String rawMode, Boolean lowLatency) {
+        if (rawMode == null) {
+            return null;
+        }
+        String norm = rawMode.trim().toLowerCase(Locale.US);
+        if (!"half".equals(norm) && !"full".equals(norm)) {
+            return null;
+        }
+        this.duplexMode = norm;
+        if (lowLatency != null) {
+            this.lowLatency = lowLatency.booleanValue();
+        }
+        Map<String, Object> duplexBlock = configBlocks.get("duplex");
+        if (duplexBlock != null) {
+            duplexBlock.put("duplex_requested", this.duplexMode);
+            duplexBlock.put("mode", this.duplexMode);
+            duplexBlock.put("low_latency", Boolean.valueOf(this.lowLatency));
+            blockActiveHashes.put("duplex", computeBlockHash("duplex", duplexBlock));
+        }
+        return this.duplexMode;
     }
 
     public long getBlockGeneration(String block) {
@@ -657,7 +812,7 @@ public final class NorthboundSession {
      * or wire order.
      */
     public int notifyWakeForUplinkAndFlushPreroll(long nowWallMs, long wakeDurMs) throws IOException {
-        return flushPrerollInternal(nowWallMs, wakeDurMs, null, -96.0, false);
+        return flushPrerollInternal(nowWallMs, wakeDurMs, null, -96.0, false, null);
     }
 
     /**
@@ -671,8 +826,72 @@ public final class NorthboundSession {
             LocalKwsEngine.KwsEvent hit,
             double rmsDbfs,
             boolean selfHeard) throws IOException {
+        return flushPrerollAndSendKwsKeywordFact(nowWallMs, hit, rmsDbfs, selfHeard, null);
+    }
+
+    public int flushPrerollAndSendKwsKeywordFact(
+            long nowWallMs,
+            LocalKwsEngine.KwsEvent hit,
+            double rmsDbfs,
+            boolean selfHeard,
+            String wireClass) throws IOException {
         long wakeDurMs = (hit != null) ? hit.wakeDurMs : -1L;
-        return flushPrerollInternal(nowWallMs, wakeDurMs, hit, rmsDbfs, selfHeard);
+        return flushPrerollInternal(nowWallMs, wakeDurMs, hit, rmsDbfs, selfHeard, wireClass);
+    }
+
+    /**
+     * {@code P1-2}: preroll blocks cached while the idle uplink gate kept capture-side VAD
+     * inference OFF (default {@code TRIGGERED} mode) carry no {@code vad_speech} of their own.
+     * Before the flush sends them, score each still-null block through the attached
+     * {@link LocalVadEngine#scorePrerollBlock} (watchdog-honouring, outside the capture cadence)
+     * so the {@code --no-default-features} R1 core gets block-aligned neural verdicts for the
+     * flushed preroll instead of falling back to energy VAD for the first segment after a wake.
+     *
+     * <p>Approximate per-block wall timestamps are reconstructed from the ring's real ~80 ms
+     * spacing and end at {@code nowWallMs}: consecutive scoring calls stay far below the
+     * engine's {@code GAP_RESET_MS} (no spurious model resets) and inference stays in ring
+     * (chronological) order. Blocks that already carry a decision keep it verbatim; a block the
+     * engine cannot score (watchdog pause) keeps {@code null} (field omitted, Core energy
+     * fallback — exactly the pre-P1-2 wire for that block).
+     *
+     * @return one verdict per batch entry, in batch order (index-aligned with {@code batch}).
+     */
+    /** Overrides the preroll VAD backfill time budget in tests ({@code 0} = skip, {@code <0} = unbounded). */
+    public void setPrerollVadBackfillBudgetMsForTest(long budgetMs) {
+        this.prerollVadBackfillBudgetMs = budgetMs;
+    }
+
+    private long computePrerollBackfillDeadlineNanos() {
+        long budgetMs = this.prerollVadBackfillBudgetMs;
+        if (budgetMs == 0L) {
+            return 0L;
+        }
+        if (budgetMs < 0L) {
+            return Long.MAX_VALUE;
+        }
+        return System.nanoTime() + budgetMs * 1_000_000L;
+    }
+
+    private Boolean[] backfillPrerollVadVerdicts(List<PrerollBlock> batch, long nowWallMs, long deadlineNanos) {
+        Boolean[] verdicts = new Boolean[batch.size()];
+        for (int i = 0; i < batch.size(); i++) {
+            verdicts[i] = batch.get(i).vadSpeech;
+        }
+        LocalVadEngine engine = localVadEngine;
+        if (engine == null || !engine.isReady() || batch.isEmpty() || deadlineNanos == 0L) {
+            return verdicts;
+        }
+        long approxTs = nowWallMs - (long) (batch.size() - 1) * PREROLL_BLOCK_APPROX_MS;
+        for (int i = 0; i < batch.size(); i++) {
+            if (verdicts[i] == null) {
+                if (deadlineNanos != Long.MAX_VALUE && System.nanoTime() >= deadlineNanos) {
+                    break;
+                }
+                verdicts[i] = engine.scorePrerollBlock(batch.get(i).pcm, approxTs);
+            }
+            approxTs += PREROLL_BLOCK_APPROX_MS;
+        }
+        return verdicts;
     }
 
     private int flushPrerollInternal(
@@ -680,9 +899,11 @@ public final class NorthboundSession {
             long wakeDurMs,
             LocalKwsEngine.KwsEvent keywordHitAfterPreroll,
             double rmsDbfs,
-            boolean selfHeard) throws IOException {
+            boolean selfHeard,
+            String wireClass) throws IOException {
         synchronized (uplinkGateLock) {
             final long startCloseEpoch = uplinkGateCloseEpoch.get();
+            final long backfillDeadlineNanos = computePrerollBackfillDeadlineNanos();
             int maxBlocks = computeWakePrerollFlushBlocks(wakeDurMs);
             int sent = 0;
             synchronized (stateLock) {
@@ -698,17 +919,23 @@ public final class NorthboundSession {
                         break;
                     }
                     List<PrerollBlock> batch = new ArrayList<PrerollBlock>();
-                    boolean emitKeywordNow = false;
+                    boolean emitKeywordAfterBatch = false;
                     synchronized (stateLock) {
                         if (uplinkGateCloseEpoch.get() != startCloseEpoch) {
                             break;
                         }
-                        if (!idlePrerollRing.isEmpty()) {
+                        if (!keywordSent) {
+                            // Snapshot only the preroll buffered BEFORE wake, then emit keyword
+                            // immediately after this initial batch so newly captured post-wake
+                            // blocks can NEVER trap keyword emission in a tail-chasing loop.
                             while (!idlePrerollRing.isEmpty()) {
                                 batch.add(idlePrerollRing.pollFirst());
                             }
-                        } else if (!keywordSent) {
-                            emitKeywordNow = true;
+                            emitKeywordAfterBatch = true;
+                        } else if (!idlePrerollRing.isEmpty()) {
+                            while (!idlePrerollRing.isEmpty()) {
+                                batch.add(idlePrerollRing.pollFirst());
+                            }
                         } else {
                             // Both preroll ring AND keyword are completely drained without any
                             // concurrent closeUplinkGateImmediately(): atomically open live uplink.
@@ -717,15 +944,17 @@ public final class NorthboundSession {
                             break;
                         }
                     }
-                    for (PrerollBlock b : batch) {
+                    Boolean[] verdicts = backfillPrerollVadVerdicts(batch, nowWallMs, backfillDeadlineNanos);
+                    for (int bi = 0; bi < batch.size(); bi++) {
+                        PrerollBlock b = batch.get(bi);
                         if (uplinkGateCloseEpoch.get() != startCloseEpoch) {
                             break;
                         }
-                        sendAudioChunkAndPresence(b.pcm, b.rmsDbfs, b.noiseFloorDbfs);
+                        sendAudioChunkAndPresence(b.pcm, b.rmsDbfs, b.noiseFloorDbfs, null, verdicts[bi]);
                         sent++;
                     }
-                    if (emitKeywordNow && uplinkGateCloseEpoch.get() == startCloseEpoch) {
-                        sendKwsKeywordFact(keywordHitAfterPreroll, rmsDbfs, selfHeard);
+                    if (emitKeywordAfterBatch && uplinkGateCloseEpoch.get() == startCloseEpoch) {
+                        sendKwsKeywordFact(keywordHitAfterPreroll, rmsDbfs, selfHeard, wireClass);
                         keywordSent = true;
                     }
                 }
@@ -757,6 +986,7 @@ public final class NorthboundSession {
         int cap = Math.max(1, Math.min(IDLE_PREROLL_CAPACITY_BLOCKS, maxBlocks));
         synchronized (uplinkGateLock) {
             final long startCloseEpoch = uplinkGateCloseEpoch.get();
+            final long backfillDeadlineNanos = computePrerollBackfillDeadlineNanos();
             int sent = 0;
             boolean hasBuffered;
             synchronized (stateLock) {
@@ -794,11 +1024,13 @@ public final class NorthboundSession {
                             break;
                         }
                     }
-                    for (PrerollBlock b : batch) {
+                    Boolean[] verdicts = backfillPrerollVadVerdicts(batch, nowWallMs, backfillDeadlineNanos);
+                    for (int bi = 0; bi < batch.size(); bi++) {
+                        PrerollBlock b = batch.get(bi);
                         if (uplinkGateCloseEpoch.get() != startCloseEpoch) {
                             break;
                         }
-                        sendAudioChunkAndPresence(b.pcm, b.rmsDbfs, b.noiseFloorDbfs);
+                        sendAudioChunkAndPresence(b.pcm, b.rmsDbfs, b.noiseFloorDbfs, null, verdicts[bi]);
                         sent++;
                     }
                 }
@@ -837,7 +1069,7 @@ public final class NorthboundSession {
             boolean allowBargeInPlayback,
             long nowWallMs) throws IOException {
         return sendAudioChunkWithGate(
-                pcm16leBytes, rmsDbfs, noiseFloorDbfs, allowBargeInPlayback, nowWallMs, null);
+                pcm16leBytes, rmsDbfs, noiseFloorDbfs, allowBargeInPlayback, nowWallMs, null, null);
     }
 
     public boolean sendAudioChunkWithGate(
@@ -847,6 +1079,25 @@ public final class NorthboundSession {
             boolean allowBargeInPlayback,
             long nowWallMs,
             Boolean echoGated) throws IOException {
+        return sendAudioChunkWithGate(
+                pcm16leBytes, rmsDbfs, noiseFloorDbfs, allowBargeInPlayback, nowWallMs, echoGated, null);
+    }
+
+    /**
+     * Gate-aware uplink with the per-block gateway-VAD decision. A gated block keeps its OWN
+     * decision in the preroll ring so the flush after a KWS trigger carries block-aligned
+     * decisions (the Linux sidecar's "latest state at send time" design would stamp every
+     * flushed preroll block with the newest decision; that is wrong here because preroll is
+     * buffered up to 1.92 s).
+     */
+    public boolean sendAudioChunkWithGate(
+            byte[] pcm16leBytes,
+            double rmsDbfs,
+            double noiseFloorDbfs,
+            boolean allowBargeInPlayback,
+            long nowWallMs,
+            Boolean echoGated,
+            Boolean vadSpeech) throws IOException {
         if (pcm16leBytes == null || pcm16leBytes.length == 0 || muted || !micCapturing) {
             return false;
         }
@@ -855,11 +1106,11 @@ public final class NorthboundSession {
                 while (idlePrerollRing.size() >= IDLE_PREROLL_CAPACITY_BLOCKS) {
                     idlePrerollRing.pollFirst();
                 }
-                idlePrerollRing.addLast(new PrerollBlock(pcm16leBytes, rmsDbfs, noiseFloorDbfs));
+                idlePrerollRing.addLast(new PrerollBlock(pcm16leBytes, rmsDbfs, noiseFloorDbfs, vadSpeech));
                 return false;
             }
         }
-        sendAudioChunkAndPresence(pcm16leBytes, rmsDbfs, noiseFloorDbfs, echoGated);
+        sendAudioChunkAndPresence(pcm16leBytes, rmsDbfs, noiseFloorDbfs, echoGated, vadSpeech);
         return true;
     }
 
@@ -904,8 +1155,35 @@ public final class NorthboundSession {
         }
     }
 
+    /**
+     * Attaches the user-space SNTP clock offset synchronizer for diagnostics/telemetry.
+     *
+     * <p>Northbound wire timestamps ({@code keyword.ts}, {@code audio_chunk.ts},
+     * {@code near_end_presence.ts_ms}, etc.) MUST remain in the connected Core's clock domain
+     * ({@code time_set} &rarr; {@code clockOffsetMs}), NOT shifted independently by SNTP.
+     * {@code hm-core}'s multi-room {@code Arbiter} already normalizes peer clocks via RTT
+     * ({@code server_time_ms} / {@code sent_at_ms} stamped by each Core's local clock); shifting
+     * only the gateway to UTC while standalone R1 Core remains on its OS clock splits
+     * {@code heard_ms} from {@code server_time_ms} by the OS skew (e.g. 3.54 s &gt;
+     * {@code COALESCE_MS} 2.4 s), causing both peers to reject each other's claims as
+     * {@code other_utterance} and declare dual {@code solo}.
+     */
+    public void setSntpClockSync(SntpClockSync sntpClockSync) {
+        this.sntpClockSync = sntpClockSync;
+    }
+
+    /** Returns the latest valid SNTP UTC offset (diagnostic only), or {@code null} if unsynced. */
+    public Long getSntpClockOffsetMs() {
+        SntpClockSync sntp = this.sntpClockSync;
+        return (sntp != null && sntp.hasValidOffset()) ? Long.valueOf(sntp.getOffsetMs()) : null;
+    }
+
+    public long getEffectiveClockOffsetMs() {
+        return this.clockOffsetMs;
+    }
+
     public long nowMs() {
-        return System.currentTimeMillis() + clockOffsetMs;
+        return System.currentTimeMillis() + getEffectiveClockOffsetMs();
     }
 
     private long nextSeq() {
@@ -924,7 +1202,22 @@ public final class NorthboundSession {
     }
 
     public static List<String> getDeviceCapabilities() {
-        return Arrays.asList(
+        return getDeviceCapabilities(false);
+    }
+
+    public static List<String> getDeviceCapabilities(boolean bluetoothSinkSupported) {
+        return getDeviceCapabilities(bluetoothSinkSupported, false);
+    }
+
+    public static List<String> getDeviceCapabilities(boolean bluetoothSinkSupported, boolean gatewayVad) {
+        return getDeviceCapabilities(bluetoothSinkSupported, gatewayVad, false);
+    }
+
+    public static List<String> getDeviceCapabilities(
+            boolean bluetoothSinkSupported,
+            boolean gatewayVad,
+            boolean otaSelfInstall) {
+        List<String> caps = new ArrayList<String>(Arrays.asList(
                 "audio_in",
                 "mic_input",
                 "audio_out",
@@ -937,8 +1230,116 @@ public final class NorthboundSession {
                 "kws_reconfigure",
                 "config_apply_v2",
                 "config_block_kws",
-                "config_block_duplex"
-        );
+                "config_block_duplex",
+                // Contract v2: this device parses config_apply(block=audio_eq) and answers with
+                // a receipt whose active_values say what really renders (AudioEqPolicy).
+                "config_block_audio_eq"
+        ));
+        if (bluetoothSinkSupported) {
+            caps.add("bluetooth_sink");
+        }
+        // Additive, only when the gateway VAD engine is verified and published: Core needs no
+        // flag to CONSUME vad_speech, the capability lets a console distinguish "declared but
+        // not yet seen" from "unsupported".
+        if (gatewayVad) {
+            caps.add("gateway_vad");
+        }
+        // Additive, only when the OTA self-install manager is attached: Core gates ota_upgrade
+        // on this so non-R1 paths (browser download page) stay distinguishable.
+        if (otaSelfInstall) {
+            caps.add("ota_self_install");
+        }
+        return caps;
+    }
+
+    public void setBluetoothSinkSupported(boolean supported) {
+        this.bluetoothSinkSupported = supported;
+    }
+
+    public boolean isBluetoothSinkSupported() {
+        return bluetoothSinkSupported;
+    }
+
+    /**
+     * {@code gateway_vad} Hello capability. Set by the service once the pinned Silero model is
+     * verified and the engine is published; advertised on the NEXT hello (each reconnect), so a
+     * first connect made before the model finished loading honestly advertises nothing.
+     */
+    public void setGatewayVadAdvertised(boolean advertised) {
+        this.gatewayVadAdvertised = advertised;
+    }
+
+    public boolean isGatewayVadAdvertised() {
+        return gatewayVadAdvertised;
+    }
+
+    /**
+     * {@code ota_self_install} Hello capability (declared the same way as {@code gateway_vad}).
+     * Set by the service once the OTA self-install manager is constructed; Core then gates
+     * {@code ota_upgrade} on it.
+     */
+    public void setOtaSelfInstallAdvertised(boolean advertised) {
+        this.otaSelfInstallAdvertised = advertised;
+    }
+
+    public boolean isOtaSelfInstallAdvertised() {
+        return otaSelfInstallAdvertised;
+    }
+
+    /**
+     * Reports the gateway package's numeric versionCode (Android manifest {@code versionCode},
+     * e.g. 455) so {@link #sendHello} includes the integer field {@code gateway_version_code}.
+     * The service sources it with {@link homes.mymate.gateway.AppUpdater#getCurrentVersionCode}
+     * (the same PackageManager query pattern the updater uses). Core parses it with
+     * {@code as_u64()}: the value must ride the wire as a JSON number, never a quoted string,
+     * or the OTA done-derivation stays unresolved forever.
+     */
+    public void setGatewayVersionCode(int versionCode) {
+        this.gatewayVersionCode = Integer.valueOf(versionCode);
+    }
+
+    /** Deployed word&rarr;intent snapshot (empty when no Core intents map is deployed). */
+    public Map<String, String> getKwsIntents() {
+        return kwsIntents;
+    }
+
+    /**
+     * Opens the live-capture uplink for {@code durationMs} without any state or LED change.
+     * Used by the per-class keyword policy after a shortcut word: Core may hold the pause for
+     * its ASR transcript (contract v0.33 hold window), and this gateway keeps the uplink closed
+     * while idle, so a bounded window is what lets the confirmation arrive.
+     */
+    public void openTranscriptConfirmWindow(long durationMs) {
+        long now = System.currentTimeMillis();
+        synchronized (stateLock) {
+            this.uplinkOpenUntilMs = Math.max(this.uplinkOpenUntilMs, now + Math.max(0L, durationMs));
+        }
+    }
+
+    /** Current active play task id for a channel ({@code "voice"|"media"}), or {@code null}. */
+    public String currentTaskIdFor(String channel) {
+        String c = normalizeChannel(channel);
+        synchronized (stateLock) {
+            return activeTaskByChannel.get(c);
+        }
+    }
+
+    public void setInitialBluetoothState(
+            boolean enabled,
+            boolean connected,
+            String peerName,
+            boolean discoverable) {
+        synchronized (stateLock) {
+            this.bluetoothEnabled = enabled;
+            this.bluetoothConnected = connected;
+            this.bluetoothPeerName = peerName != null ? peerName : "";
+            this.bluetoothDiscoverable = discoverable;
+        }
+    }
+
+    public List<String> getActiveCapabilities() {
+        return getDeviceCapabilities(
+                bluetoothSinkSupported, gatewayVadAdvertised, otaSelfInstallAdvertised);
     }
 
     public static String computeCapabilityFingerprint(List<String> caps) {
@@ -963,6 +1364,13 @@ public final class NorthboundSession {
         frame.put("supported_versions", Arrays.asList(Integer.valueOf(0), Integer.valueOf(2)));
         frame.put("gateway", GATEWAY_NAME);
         frame.put("gateway_version", GATEWAY_VERSION);
+        // Contract v0.36 (additive optional): Core's OTA loop derives "done" from this numeric
+        // readback on the post-install reconnect (parse_hello_version_code -> as_u64). Omitted
+        // when unset so older Cores and hello consumers see exactly the v2.5 shape.
+        Integer vc = this.gatewayVersionCode;
+        if (vc != null) {
+            frame.put("gateway_version_code", vc);
+        }
         frame.put("aec_tail_ms", Integer.valueOf(aecTailMs));
         frame.put("profile_version", PROFILE_VERSION);
         String tok = this.authToken;
@@ -974,8 +1382,20 @@ public final class NorthboundSession {
         dev.put("stable_id", deviceId);
         dev.put("model", deviceModel);
         dev.put("firmware", firmwareVersion);
-        dev.put("capabilities", new ArrayList<String>(getDeviceCapabilities()));
+        dev.put("capabilities", new ArrayList<String>(getActiveCapabilities()));
         dev.put("audio_profile", AUDIO_PROFILE);
+        // Additive gateway-VAD facts (ignored by older Cores). Present only while the capability
+        // is advertised, so the two can never disagree.
+        if (gatewayVadAdvertised) {
+            Map<String, Object> vad = new LinkedHashMap<String, Object>();
+            vad.put("model", LocalVadEngine.MODEL_FILE);
+            vad.put("sha256", LocalVadEngine.MODEL_SHA256);
+            vad.put("threshold", Float.valueOf(LocalVadEngine.THRESHOLD));
+            vad.put("gain", Float.valueOf(LocalVadEngine.INPUT_GAIN));
+            vad.put("block_aligned", Boolean.TRUE);
+            vad.put("mode", localVadEngine != null ? localVadEngine.getMode().id : LocalVadEngine.DEFAULT_MODE.id);
+            dev.put("vad", vad);
+        }
 
         List<Object> devices = new ArrayList<Object>(1);
         devices.add(dev);
@@ -990,6 +1410,15 @@ public final class NorthboundSession {
     public void sendInitialReports() throws IOException {
         sendModeReport();
         sendMuteState("device_boot", null);
+        if (bluetoothSinkSupported) {
+            sendBluetoothState(
+                    bluetoothEnabled,
+                    bluetoothConnected,
+                    bluetoothPeerName,
+                    bluetoothDiscoverable,
+                    "device_boot",
+                    null);
+        }
         sendVolumeReceipt("vol:boot:1", volumeLinear, "device_confirmed");
         LocalKwsEngine eng = this.localKwsEngine;
         String kwsState;
@@ -1044,6 +1473,9 @@ public final class NorthboundSession {
             case "mute_set":
                 onMuteSetFrame(frame);
                 break;
+            case "bluetooth_set":
+                onBluetoothSetFrame(frame);
+                break;
             case "volume_set":
                 onVolumeSetFrame(frame);
                 break;
@@ -1068,6 +1500,9 @@ public final class NorthboundSession {
             case "kws_deploy":
                 onKwsDeployFrame(frame);
                 break;
+            case "audio_eq":
+                onAudioEqFrame(frame);
+                break;
             case "config_state_get":
                 onConfigStateGetFrame(frame);
                 break;
@@ -1077,9 +1512,28 @@ public final class NorthboundSession {
             case "config_apply":
                 onConfigApplyFrame(frame);
                 break;
+            case "ota_upgrade":
+                onOtaUpgradeFrame(frame);
+                break;
             default:
+                // Unknown frame types are ignored (protocol-forward compatibility).
                 break;
         }
+    }
+
+    /**
+     * Core {@code ota_upgrade}: {@code {type:"ota_upgrade", url, sha256, version_code}}.
+     * Validation and every {@code ota_progress} event live in the OTA manager; the session only
+     * forwards the raw values. {@code url} is either {@code 127.0.0.1:<core-port>} (standalone:
+     * Core runs on the same R1) or a LAN address (household) — plain HTTP either way.
+     */
+    private void onOtaUpgradeFrame(Map<String, Object> frame) {
+        String url = MiniJson.getString(frame, "url", "");
+        String sha256Hex = MiniJson.getString(frame, "sha256", "");
+        long versionCode = frame.containsKey("version_code")
+                ? MiniJson.getLong(frame, "version_code", -1L)
+                : -1L;
+        listener.onOtaUpgradeRequested(url, sha256Hex, versionCode);
     }
 
     private void onHelloAckFrame(Map<String, Object> frame) throws IOException {
@@ -1143,24 +1597,30 @@ public final class NorthboundSession {
     }
 
     private void onModeSetFrame(Map<String, Object> frame) throws IOException {
-        String nextDuplex = MiniJson.getString(frame, "duplex_requested",
+        String requestedDuplex = MiniJson.getString(frame, "duplex_requested",
                 MiniJson.getString(frame, "duplex_mode", this.duplexMode));
         boolean nextLowLatency = MiniJson.getBoolean(frame, "low_latency", this.lowLatency);
+        String applied;
         synchronized (stateLock) {
-            this.duplexMode = nextDuplex;
-            this.lowLatency = nextLowLatency;
-            if (!isActiveUplinkAssistantState(this.assistantState)
+            // Single writer: validated value, all block fields rewritten, hash recomputed.
+            // An invalid value is refused (state unchanged) instead of stored as-is.
+            applied = applyDuplexModeLocked(requestedDuplex, Boolean.valueOf(nextLowLatency));
+            if (applied == null) {
+                listener.onProtocolFrameLog("REJECT", "mode_set",
+                        "invalid duplex_requested=" + requestedDuplex + " (state unchanged)");
+            } else if (!isActiveUplinkAssistantState(this.assistantState)
                     && "speaking".equalsIgnoreCase(this.assistantState)) {
                 this.uplinkOpenUntilMs = 0L;
             }
-            Map<String, Object> duplexBlock = configBlocks.get("duplex");
-            if (duplexBlock != null) {
-                duplexBlock.put("mode", nextDuplex);
-                duplexBlock.put("low_latency", Boolean.valueOf(nextLowLatency));
-            }
+        }
+        if (applied == null) {
+            // Report the truthful current mode so Core's store converges instead of showing a
+            // value this device never accepted.
+            sendModeReport();
+            return;
         }
         sendModeReport();
-        listener.onModeChanged(nextDuplex, nextLowLatency);
+        listener.onModeChanged(applied, nextLowLatency);
     }
 
     private void onMuteSetFrame(Map<String, Object> frame) throws IOException {
@@ -1171,6 +1631,16 @@ public final class NorthboundSession {
         }
         sendMuteState("core_set", taskId);
         listener.onMuteChanged(nextMuted, "core_set");
+    }
+
+    private void onBluetoothSetFrame(Map<String, Object> frame) throws IOException {
+        boolean nextEnabled = MiniJson.getBoolean(frame, "enabled", false);
+        String taskId = MiniJson.getString(frame, "task_id", null);
+        if (!bluetoothSinkSupported) {
+            sendBluetoothState(false, false, "", false, "unsupported", taskId);
+            return;
+        }
+        listener.onBluetoothSetRequested(nextEnabled, taskId);
     }
 
     private void onVolumeSetFrame(Map<String, Object> frame) throws IOException {
@@ -1365,6 +1835,12 @@ public final class NorthboundSession {
                 MiniJson.getBoolean(frame, "per_device_override", false));
         boolean hasRetreatField = frame.containsKey("retreat_words");
         List<Object> rawRetreatWords = hasRetreatField ? MiniJson.getArray(frame, "retreat_words") : null;
+        // Contract v0.33: deployed word->intent map ([word, intent] pairs). An absent field keeps
+        // the previous map; an older Core never sends it and the map stays empty (no classes).
+        boolean hasIntentsField = frame.containsKey("intents");
+        Map<String, String> nextIntents = hasIntentsField
+                ? KeywordClassPolicy.parseIntents(frame.get("intents"))
+                : null;
 
         List<String> parsedKeywords = new ArrayList<String>();
         int keywordLineCount = 0;
@@ -1460,6 +1936,9 @@ public final class NorthboundSession {
                 this.kwsIntentsHash = intentsHash;
                 this.kwsThreshold = nextThreshold;
                 this.kwsScore = nextScore;
+                if (nextIntents != null) {
+                    this.kwsIntents = KeywordClassPolicy.copyIntents(nextIntents);
+                }
                 if (!parsedKeywords.isEmpty()) {
                     List<String> filteredWake = new ArrayList<String>();
                     for (String kw : parsedKeywords) {
@@ -1498,6 +1977,36 @@ public final class NorthboundSession {
     private void onConfigStateGetFrame(Map<String, Object> frame) throws IOException {
         String requestId = MiniJson.getString(frame, "request_id", null);
         sendConfigState(requestId);
+    }
+
+    /**
+     * Legacy (pre-v2) {@code CoreFrame::AudioEq}: {@code {type:"audio_eq", device, curve,
+     * bands:[{freq,gain_db,q}]}}. Applied through the same device pipeline as the v2 block;
+     * there is no receipt frame on this path, so the applied truth is published by refreshing
+     * {@code config_state} (the {@code audio_eq} block active_values now describe what renders).
+     */
+    private void onAudioEqFrame(Map<String, Object> frame) throws IOException {
+        String curve = MiniJson.getString(frame, "curve", null);
+        List<Object> bands = MiniJson.getArray(frame, "bands");
+        if (!AudioEqPolicy.isValidCurve(curve)) {
+            listener.onProtocolFrameLog("REJECT", "audio_eq", "missing curve");
+            return;
+        }
+        AudioEqApplyResult result = listener.onAudioEqRequested(curve.trim(), bands, "legacy_frame");
+        synchronized (stateLock) {
+            Map<String, Object> target = configBlocks.get("audio_eq");
+            if (target != null && result != null && result.applied && result.activeValues != null) {
+                target.clear();
+                target.putAll(result.activeValues);
+                blockActiveHashes.put("audio_eq", computeBlockHash("audio_eq", target));
+            }
+        }
+        listener.onProtocolFrameLog("APPLY", "audio_eq",
+                "curve=" + curve.trim() + " applied=" + (result != null && result.applied)
+                        + (result != null && result.detail != null ? " detail=" + result.detail : ""));
+        if (result != null && result.applied) {
+            sendConfigState(null);
+        }
     }
 
     /**
@@ -1549,6 +2058,11 @@ public final class NorthboundSession {
                     if (rawMode != null && !"half".equalsIgnoreCase(rawMode) && !"full".equalsIgnoreCase(rawMode)) {
                         blockers.add("invalid_duplex_mode:" + rawMode);
                     }
+                } else if ("audio_eq".equals(block)) {
+                    String rawCurve = MiniJson.getString(values, "curve", null);
+                    if (!AudioEqPolicy.isValidCurve(rawCurve)) {
+                        blockers.add("invalid_audio_eq_curve");
+                    }
                 } else if ("kws".equals(block)) {
                     if (values.containsKey("threshold")) {
                         double thr = MiniJson.getDouble(values, "threshold", -1.0);
@@ -1588,7 +2102,10 @@ public final class NorthboundSession {
             }
             resp.put("gateway_boot_id", gatewayBootId);
             resp.put("state_revision", Long.valueOf(stateRevision));
-            resp.put("capability_fingerprint", computeCapabilityFingerprint(getDeviceCapabilities()));
+            // Mirror the Hello-time conditional: the fingerprint must be computed over the SAME
+            // advertised capability list (incl. gateway_vad when published) as sendHello() /
+            // sendConfigState(), never the static default list (diagnostic-only divergence).
+            resp.put("capability_fingerprint", computeCapabilityFingerprint(getActiveCapabilities()));
             resp.put("ts", Long.valueOf(nowMs()));
         }
         sendFrame(resp);
@@ -1663,6 +2180,7 @@ public final class NorthboundSession {
         double kwsNextScore = prevKwsScore;
         List<String> kwsParsedKeywords = new ArrayList<String>();
         List<String> kwsNextRetreatList = null;
+        Map<String, String> kwsNextIntents = null;
         String duplexNextMode = null;
         boolean prevNorthboundKwsSynced = false;
         boolean markedNorthboundKwsSynced = false;
@@ -1681,10 +2199,36 @@ public final class NorthboundSession {
             }
         }
 
+        // audio_eq (v2 block): validate the curve, hand it to the device's sound pipeline through
+        // the listener, and report WHAT THE DEVICE REALLY RENDERS. The receipt is the only thing
+        // Core trusts; claiming "active" for an unrepresentable voicing would be the same placebo
+        // the console used to show with `sent: []`.
+        AudioEqApplyResult eqResult = null;
+        if (!unsupportedBlock && !superseded && !fenceFailed && "audio_eq".equals(block) && values != null) {
+            String rawCurve = MiniJson.getString(values, "curve", null);
+            List<Object> rawBands = MiniJson.getArray(values, "bands");
+            if (!AudioEqPolicy.isValidCurve(rawCurve)) {
+                applyFailed = true;
+                applyFailReason = "invalid_audio_eq_curve";
+            } else {
+                eqResult = listener.onAudioEqRequested(rawCurve.trim(), rawBands, "config_apply_v2");
+                if (eqResult == null || !eqResult.applied) {
+                    applyFailed = true;
+                    applyFailReason = eqResult != null && eqResult.errorCode != null
+                            ? eqResult.errorCode
+                            : "audio_eq_apply_failed";
+                }
+            }
+        }
+
         if (!unsupportedBlock && !superseded && !fenceFailed && "kws".equals(block) && values != null) {
             String keywordsText = MiniJson.getString(values, "keywords",
                     MiniJson.getString(values, "keywords_txt", ""));
             kwsNextIntentsHash = MiniJson.getString(values, "intents_hash", prevIntentsHash);
+            if (values.containsKey("intents")) {
+                kwsNextIntents = KeywordClassPolicy.copyIntents(
+                        KeywordClassPolicy.parseIntents(values.get("intents")));
+            }
             double rawKwsThr = MiniJson.getDouble(values, "threshold", prevKwsThr);
             double rawKwsScore = MiniJson.getDouble(values, "score", prevKwsScore);
             boolean explicitOverride = MiniJson.getBoolean(values, "device_override",
@@ -1792,6 +2336,9 @@ public final class NorthboundSession {
                     this.kwsThreshold = kwsNextThreshold;
                     this.kwsScore = kwsNextScore;
                     this.kwsIntentsHash = kwsNextIntentsHash;
+                    if (kwsNextIntents != null) {
+                        this.kwsIntents = kwsNextIntents;
+                    }
                     if (kwsDeployedHash != null && !kwsDeployedHash.isEmpty()) {
                         this.kwsLoadedHash = kwsDeployedHash;
                     }
@@ -1817,19 +2364,24 @@ public final class NorthboundSession {
                     target.put("exit_keywords", new ArrayList<String>(this.retreatKeywords));
                 } else if ("duplex".equals(block)) {
                     if (duplexNextMode != null) {
-                        this.duplexMode = duplexNextMode;
+                        // Single writer: validated value, all block fields, recomputed hash.
+                        applyDuplexModeLocked(duplexNextMode,
+                                Boolean.valueOf(MiniJson.getBoolean(target, "low_latency", this.lowLatency)));
                     }
-                    this.lowLatency = MiniJson.getBoolean(target, "low_latency", this.lowLatency);
                     if (!isActiveUplinkAssistantState(this.assistantState)
                             && "speaking".equalsIgnoreCase(this.assistantState)) {
                         this.uplinkOpenUntilMs = 0L;
                     }
-                    target.put("duplex_requested", this.duplexMode);
-                    target.put("mode", this.duplexMode);
-                    target.put("low_latency", Boolean.valueOf(this.lowLatency));
                     notifyDuplexApplied = true;
                     appliedDuplexMode = this.duplexMode;
                     appliedLowLatency = this.lowLatency;
+                } else if ("audio_eq".equals(block) && eqResult != null) {
+                    // active_values describe what the DEVICE really renders (the requested curve
+                    // plus the honest rendering verdict), not an echo of the request.
+                    target.clear();
+                    if (eqResult.activeValues != null) {
+                        target.putAll(eqResult.activeValues);
+                    }
                 }
                 appliedSnapshot = new LinkedHashMap<String, Object>(target);
             }
@@ -1862,6 +2414,12 @@ public final class NorthboundSession {
             if (superseded && supersededDetail != null) {
                 Map<String, Object> ev = new LinkedHashMap<String, Object>();
                 ev.put("reason", supersededDetail);
+                receipt.put("evidence", ev);
+            }
+            if (!overallFailed && "audio_eq".equals(block) && eqResult != null
+                    && eqResult.detail != null && !eqResult.detail.isEmpty()) {
+                Map<String, Object> ev = new LinkedHashMap<String, Object>();
+                ev.put("detail", eqResult.detail);
                 receipt.put("evidence", ev);
             }
             if (fenceFailed) {
@@ -1952,6 +2510,36 @@ public final class NorthboundSession {
             this.muted = nextMuted;
         }
         sendMuteState(source, null);
+    }
+
+    public void sendBluetoothState(
+            boolean enabled,
+            boolean connected,
+            String peerName,
+            boolean discoverable,
+            String source,
+            String taskId) throws IOException {
+        String cleanPeer = peerName != null ? peerName : "";
+        synchronized (stateLock) {
+            this.bluetoothEnabled = enabled;
+            this.bluetoothConnected = connected;
+            this.bluetoothPeerName = cleanPeer;
+            this.bluetoothDiscoverable = discoverable;
+        }
+        Map<String, Object> frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "bluetooth_state");
+        frame.put("device", deviceId);
+        frame.put("ts", Long.valueOf(nowMs()));
+        frame.put("seq", Long.valueOf(nextSeq()));
+        frame.put("enabled", Boolean.valueOf(enabled));
+        frame.put("connected", Boolean.valueOf(connected));
+        frame.put("peer_name", cleanPeer);
+        frame.put("discoverable", Boolean.valueOf(discoverable));
+        frame.put("source", source != null ? source : "hardware");
+        if (taskId != null) {
+            frame.put("task_id", taskId);
+        }
+        sendFrame(frame);
     }
 
     public void sendVolumeReceipt(String taskId, double effectiveVolume, String stage) throws IOException {
@@ -2096,6 +2684,24 @@ public final class NorthboundSession {
         sendFrame(frame);
     }
 
+    /**
+     * OTA self-install progress event, serialized EXACTLY per the fixed wire contract:
+     * {@code {"type":"ota_progress","stage":"downloading|verifying|installing|failed",
+     * "percent":<0..100 or null>,"error":"<short reason or null>","version_code":<u32 or null>}}.
+     * All four keys are always present; absent information is an explicit JSON null. There is
+     * deliberately no done stage — Core derives completion from the reconnected version_code.
+     */
+    public void sendOtaProgress(String stage, Long percent, String error, Long versionCode)
+            throws IOException {
+        Map<String, Object> frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "ota_progress");
+        frame.put("stage", stage);
+        frame.put("percent", percent);
+        frame.put("error", error);
+        frame.put("version_code", versionCode);
+        sendFrame(frame);
+    }
+
     public void sendKwsReport(String state, String detail) throws IOException {
         sendKwsReport(state, detail, null);
     }
@@ -2192,7 +2798,7 @@ public final class NorthboundSession {
 
     public void sendConfigState(String requestId) throws IOException {
         Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        List<String> caps = getDeviceCapabilities();
+        List<String> caps = getActiveCapabilities();
         LocalKwsEngine eng = this.localKwsEngine;
         String liveDiskKwsHash = (eng != null) ? eng.getCurrentKeywordsHash() : null;
         synchronized (stateLock) {
@@ -2318,6 +2924,20 @@ public final class NorthboundSession {
             double rmsDbfs,
             double noiseFloorDbfs,
             Boolean echoGated) throws IOException {
+        sendAudioChunkAndPresence(pcm16leBytes, rmsDbfs, noiseFloorDbfs, echoGated, null);
+    }
+
+    /**
+     * Emits one {@code audio_chunk}. {@code vadSpeech} is the block-aligned gateway VAD decision
+     * for THIS block's PCM: written only when non-null (absent = unknown, Core energy fallback),
+     * exactly like the Linux gateway's sidecar field and Core's own round-trip tests.
+     */
+    public void sendAudioChunkAndPresence(
+            byte[] pcm16leBytes,
+            double rmsDbfs,
+            double noiseFloorDbfs,
+            Boolean echoGated,
+            Boolean vadSpeech) throws IOException {
         if (pcm16leBytes == null || pcm16leBytes.length == 0 || muted || !micCapturing) {
             return;
         }
@@ -2368,6 +2988,9 @@ public final class NorthboundSession {
         if (echoGated != null) {
             chunkFrame.put("echo_gated", echoGated);
         }
+        if (vadSpeech != null) {
+            chunkFrame.put("vad_speech", vadSpeech);
+        }
         sendFrame(chunkFrame);
 
         if (emitPresence) {
@@ -2406,15 +3029,26 @@ public final class NorthboundSession {
 
     /**
      * Send an on-device Sherpa-ONNX {@code hm-kws} keyword fact with full XiaoAi L1+L2 acoustic evidence.
+     * {@code wireClass} is the Contract v0.33 class declaration derived from the deployed intents
+     * map ({@code wake}/{@code shortcut}/{@code retreat}/{@code exit}); {@code null} omits the
+     * field (older Core, no intents map) and Core infers the class from its own table.
      */
     public void sendKwsKeywordFact(
             LocalKwsEngine.KwsEvent hit,
             double rmsDbfs,
             boolean selfHeard) throws IOException {
+        sendKwsKeywordFact(hit, rmsDbfs, selfHeard, null);
+    }
+
+    public void sendKwsKeywordFact(
+            LocalKwsEngine.KwsEvent hit,
+            double rmsDbfs,
+            boolean selfHeard,
+            String wireClass) throws IOException {
         if (hit == null || hit.keyword == null || hit.keyword.isEmpty()) {
             return;
         }
-        long tsMs = hit.detectedWallMs > 0 ? (hit.detectedWallMs + clockOffsetMs) : nowMs();
+        long tsMs = hit.detectedWallMs > 0 ? (hit.detectedWallMs + getEffectiveClockOffsetMs()) : nowMs();
 
         Map<String, Object> kwFrame = new LinkedHashMap<String, Object>();
         kwFrame.put("type", "keyword");
@@ -2453,6 +3087,9 @@ public final class NorthboundSession {
         kwFrame.put("lag_ms", Long.valueOf(Math.max(0L, hit.lagMs)));
         if (hit.tier != null && !hit.tier.isEmpty()) {
             kwFrame.put("kws_tier", hit.tier);
+        }
+        if (wireClass != null && !wireClass.isEmpty()) {
+            kwFrame.put("class", wireClass);
         }
         if (hit.wakeDurMs > 0) {
             kwFrame.put("wake_dur_ms", Long.valueOf(hit.wakeDurMs));
@@ -2536,30 +3173,66 @@ public final class NorthboundSession {
             long fedMs,
             long lagMs,
             double rmsDbfs) throws IOException {
+        sendRetreatFull(keyword, latencyMs, flushedChannels, fedMs, lagMs, rmsDbfs,
+                false, null, null);
+    }
+
+    /**
+     * Full retreat fact (Android issue {@code #40}, self-hear guard half).
+     *
+     * <p>2.5.1 hard-coded {@code self_heard=false} and always sent {@code local_exit_flushed}
+     * first, so a retreat echo of the gateway's own TTS both cut the answer locally AND executed
+     * the session exit on Core. Now:
+     * <ul>
+     *   <li>{@code selfHeard} carries the guard's measured echo verdict (the Core rule
+     *       {@code self_heard && retreat_is_own_overlap} suppresses a self-heard retreat on a
+     *       Leased link — but ONLY when the fact also carries {@code overlap}, which 2.5.1 never
+     *       sent, so the suppression was unreachable on Android);</li>
+     *   <li>{@code overlap} describes, on the same capture sample clock, the span of this
+     *       keyword window that our own live answer ({@code play_id}) was playing over; attached
+     *       only when the reference was genuinely live during the window;</li>
+     *   <li>{@code localExit=false} (the guard vetoed the cut): NO {@code local_exit_flushed}
+     *       and nothing flushed locally — Core decides from the fact alone.</li>
+     * </ul>
+     *
+     * @param voiceOverlapId current voice ({@code answer}) play id when our own TTS was live
+     *                       during the keyword window, else {@code null}
+     */
+    public void sendRetreatFull(
+            String keyword,
+            long latencyMs,
+            List<String> flushedChannels,
+            long fedMs,
+            long lagMs,
+            double rmsDbfs,
+            boolean selfHeard,
+            String wireClass,
+            String voiceOverlapId) throws IOException {
         long tsMs = nowMs();
         String kw = (keyword == null || keyword.isEmpty()) ? "退下吧" : keyword;
-        List<String> chs = (flushedChannels != null && !flushedChannels.isEmpty())
-                ? flushedChannels
-                : Arrays.asList("voice", "music");
+        boolean localExit = flushedChannels != null && !flushedChannels.isEmpty();
+        List<String> chs = localExit ? flushedChannels : Arrays.asList("voice", "music");
 
-        synchronized (stateLock) {
-            this.activePlays.clear();
-            this.activeTaskByChannel.clear();
+        if (localExit) {
+            synchronized (stateLock) {
+                this.activePlays.clear();
+                this.activeTaskByChannel.clear();
+            }
+            closeUplinkGateImmediately();
+            this.assistantState = "idle";
+
+            // 1. local_exit_flushed FIRST (before keyword tears down core session ownership)
+            Map<String, Object> exitFrame = new LinkedHashMap<String, Object>();
+            exitFrame.put("type", "local_exit_flushed");
+            exitFrame.put("device", deviceId);
+            exitFrame.put("keyword", kw);
+            exitFrame.put("ts", Long.valueOf(tsMs));
+            exitFrame.put("latency_ms", Long.valueOf(Math.max(1L, latencyMs)));
+            exitFrame.put("channels", chs);
+            sendFrame(exitFrame);
         }
-        closeUplinkGateImmediately();
-        this.assistantState = "idle";
 
-        // 1. local_exit_flushed FIRST (before keyword tears down core session ownership)
-        Map<String, Object> exitFrame = new LinkedHashMap<String, Object>();
-        exitFrame.put("type", "local_exit_flushed");
-        exitFrame.put("device", deviceId);
-        exitFrame.put("keyword", kw);
-        exitFrame.put("ts", Long.valueOf(tsMs));
-        exitFrame.put("latency_ms", Long.valueOf(Math.max(1L, latencyMs)));
-        exitFrame.put("channels", chs);
-        sendFrame(exitFrame);
-
-        // 2. keyword fact SECOND (seq is required by hm-core GatewayFrame::Keyword)
+        // 2. keyword fact (seq is required by hm-core GatewayFrame::Keyword)
         Map<String, Object> kwFrame = new LinkedHashMap<String, Object>();
         kwFrame.put("type", "keyword");
         kwFrame.put("device", deviceId);
@@ -2583,7 +3256,22 @@ public final class NorthboundSession {
             long endSample = Math.max(durSamples, cursor);
             long startSample = Math.max(0L, endSample - durSamples);
             if (startSample < endSample) {
-                kwFrame.put("origin", buildLeasedAudioOrigin(lease, epoch, ticket, inputId, startSample, endSample));
+                Map<String, Object> leased = buildLeasedAudioOrigin(
+                        lease, epoch, ticket, inputId, startSample, endSample);
+                if (voiceOverlapId != null && !voiceOverlapId.isEmpty()) {
+                    // PlaybackOverlap on the SAME capture clock: the keyword's own window was
+                    // captured under our live answer. Core matches capture_epoch/ticket and
+                    // interval intersection, then checks play_id is a live answer of the
+                    // current participation generation before honouring the self-heard veto.
+                    Map<String, Object> overlap = new LinkedHashMap<String, Object>();
+                    overlap.put("play_id", voiceOverlapId);
+                    overlap.put("capture_epoch", epoch);
+                    overlap.put("ticket", ticket);
+                    overlap.put("start_sample", Long.valueOf(startSample));
+                    overlap.put("end_sample", Long.valueOf(endSample));
+                    leased.put("overlap", overlap);
+                }
+                kwFrame.put("origin", leased);
             }
         }
         kwFrame.put("ts", Long.valueOf(tsMs));
@@ -2592,9 +3280,12 @@ public final class NorthboundSession {
         if (fedMs > 0) {
             kwFrame.put("fed_ms", Long.valueOf(fedMs));
         }
-        kwFrame.put("self_heard", Boolean.FALSE);
+        kwFrame.put("self_heard", Boolean.valueOf(selfHeard));
         kwFrame.put("rms_dbfs", Double.valueOf(round2(rmsDbfs)));
         kwFrame.put("lag_ms", Long.valueOf(Math.max(0L, lagMs)));
+        if (wireClass != null && !wireClass.isEmpty()) {
+            kwFrame.put("class", wireClass);
+        }
         sendFrame(kwFrame);
     }
 

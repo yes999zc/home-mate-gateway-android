@@ -9,7 +9,7 @@
     <a href="https://harness.fan">官方网站 (harness.fan)</a>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/Release-v2.5.0_(小瑞像素桌宠)-E5A952?style=flat-square" alt="Release v2.5.0" />
+    <img src="https://img.shields.io/badge/Release-v2.6.0_(R1语音前端_%2B_网关VAD)-E5A952?style=flat-square" alt="Release v2.6.0" />
     <img src="https://img.shields.io/badge/Android-5.0_(API_21)_~_16-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 5-16" />
     <img src="https://img.shields.io/badge/Protocol-Northbound_v2-2563EB?style=flat-square" alt="Northbound v2" />
     <img src="https://img.shields.io/badge/离线唤醒-Sherpa--ONNX_JNI-1f6b45?style=flat-square" alt="离线唤醒" />
@@ -38,26 +38,25 @@
 
 | 仓库 | 最新版本 | 定位 | 关系 |
 | :--- | :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.5.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.1) | 核心边缘大脑（`hm-core` + Vue 3 控制台 + 家庭主脑编排） | **必需前置条件**：需先在 NAS / Docker / 电脑或音箱上运行至少一台 `hm-core` |
-| **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.2.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.1) | Linux 统一硬件语音网关（Echo Dot 2 + 小米 LX06 256MB / 128MB） | 家庭硬件音箱节点，可在 Android「全屋」页统一发现与控播 |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.6.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.0) | 核心边缘大脑（`hm-core` + Vue 3 控制台 + 家庭主脑编排） | **必需前置条件**：需先在 NAS / Docker / 电脑或音箱上运行至少一台 `hm-core` |
+| **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.3.0`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.0) | Linux 统一硬件语音网关（Echo Dot 2 + 小米 LX06 256MB / 128MB） | 家庭硬件音箱节点，可在 Android「全屋」页统一发现与控播 |
 | **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | ESP-IDF 6.1 一仓三板 ESP32-S3 网关（CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏） | 同屋 ESP32-S3 桌面屏与语音终端（WakeNet9、全双工 S2S、`DisplayImage`） |
-| **`yes999zc/home-mate-gateway-android`** *（本仓）* | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | Android 通用自适应零依赖 APK（内置**小瑞像素桌宠**）；原生**斐讯 R1（`device/r1/`）**语音前端与**网关 Silero VAD** 随即将发布的 `v2.6.0` 提供 | 通过局域网或 Tailscale 接入 `hm-core`，兼具远场语音终端 + 全屋中控 |
+| **`yes999zc/home-mate-gateway-android`** *（本仓）* | [`v2.6.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.0) | Android 通用自适应零依赖 APK（内置**小瑞像素桌宠**、**斐讯 R1 `device/r1/` 自适应支持**与**网关侧 Silero VAD**） | 通过局域网或 Tailscale 接入 `hm-core`，兼具远场语音终端 + 全屋中控 |
 
-### 斐讯 R1 智能音箱支持（`device/r1/`）—— 随即将发布的 `v2.6.0` 提供（发布前预告）
+### 斐讯 R1 智能音箱原生自适应支持（`v2.5.1`）
+- 直接集成于通用 APK 内置独立隔离模块 `device/r1/`（普通手机/平板零开销自动跳过，不新增仓库）。
+- 针对 RK3229 32 位四核深度优化：单线程离线 KWS（待机 CPU 从 74% 降至 ~22%）、15 秒重载超时、低延迟局域网播放缓冲、防跨房微弱底噪误唤醒门限与全仓 Android 5.1 (API 22) 字节码零隐患校验。
+- 复用原厂 `msgcenter` 氛围灯与音乐律动灯效、原厂 DSP 音效与 5 段哈曼 EQ 预设、顶键快捷操作，以及原厂 `EchoService` **蓝牙 A2DP Sink + DLNA + AirPlay** 无线投送与语音焦点协同。
+- 告别 `scrcpy`，一键命令行自动化配机：`tools/provision_r1.py` — 详见 **[斐讯 R1 零拆机接入指南](docs/phicomm-r1-guide.zh-CN.md)** / **[English Guide](docs/phicomm-r1-guide.md)**。
 
-对**斐讯 R1 语音音箱**的原生支持（原厂固件、免 Root、首次安装走 **ADB over Wi-Fi**）将随即将发布的 `v2.6.0` 提供——隔离的 `device/r1/` 自适应模块仅在 R1 类硬件上激活（标准安卓手机 / 平板零开销）：
-
-- **R1 硬件适配（`device/r1/` 模块）**：RK3229 单线程 KWS（待机 CPU 约 22%）、15 秒 32 位重载超时、更紧的 pre-AGC 静音底噪门控与局域网低延迟播放缓冲。
-- **复用原厂体验**：复用原厂 `msgcenter` 氛围灯与随乐律动灯效、原厂 DSP 音效、5 段 Harman EQ 预设、顶部实体按键快捷方式，以及原厂 `EchoService` 的 **蓝牙 A2DP Sink + DLNA + AirPlay**（语音音频焦点协同）。
-- **按类关键词处理（v0.33）**：Core 下发的直达指令词（暂停 / 继续 / 下一首 / 停止）以类别标记的关键词事实直接转发，**不打开唤醒窗口**——不进 `listening`、不暂停外部播放器、不冲刷预滚缓冲；真实唤醒词仍走经典路径（无意图表的旧 Core 保持乐观唤醒，2.5 秒无应答自动回退）。
-- **退场自闻守卫**：双否决退场规则（近端占优 + 实测锁定之消除器信任）门控本地退场；被否决的退场以真实 `self_heard` 判定加 `PlaybackOverlap` 描述符（`play_id` + 同采集时钟区间）转发，让 Core 的 `self_heard_retreat_overlap` 否决首次在此链路可达。
-- **块对齐网关 VAD（`gateway_vad`）**：固定 Silero 模型（使用前 sha256 校验）为每 80 ms 上行块打上在上行门控**之前**算出的独立 `vad_speech` 判定，冲刷预滚不再继承更新的判定。默认 `triggered` 模式仅在语音回合开启时推理（待机 CPU 不变）；`reduced` / `continuous` 位于 `gateway_vad_mode` 之后并配 >60 ms 看门狗，还可在配机时经 `tools/provision_r1.py --gateway-vad on|off --gateway-vad-mode triggered|reduced|continuous` 切换（回读校验落地状态）。
-- **诚实的核心 `audio_eq` 落地回执**：网关声明 `config_block_audio_eq` 能力；`off` 映射为真正的 FLAT 直通（释放软件 Equalizer/BassBoost），Core 音色按设备所选预设渲染并给出如实回执（`rendering:"device_preset"`、`bands_rendered:false`），落地失败上报 `failed` + `error_code`——绝不假报成功。
-- **稳定预配设备 id 与 AEC 测量工具**：`--device-id` 经系统设置存储在重装后持久保留（读写校验；不再产生孤儿 `android-rk322x-box-*` 记录）；开发者专用的 30 秒硬件 AEC 采集分流加离线 `tools/aec_erle.py` ERLE 分析（自测从 20 dB 期望恢复 19.94 dB），用测量而非假设回答硬件 AEC 问题。
-- **首次安装与配机脚本**：`tools/provision_r1.py` 一条命令完成零 `scrcpy` 配置——APK 安装、R1 准备、网关配对与 Core 主机配置——并提供 `--skip-install` / `--skip-prep` / `--no-verify` 重跑开关；详细斐讯 R1 接入指南（中 / EN）随 `v2.6.0` 在本仓发布。
-- **单机独立伴侣配对**：可把设备网关指向跑在 R1 本体的**单机独立伴侣核心**——[yes999zc/home-mate](https://github.com/yes999zc/home-mate) 中的 `companion/android-core/` APK 在音箱本体运行 `hm-core`（回环 `:8932`、Web 控制台 `:8930`、零 NAS/零 Docker），经 `provision_r1.py --core-host 127.0.0.1` 配机指向回环。伴侣预编译 APK 随即将发布的 Core `v0.6.0` 提供；伴侣源码现已在该仓公开。
-
-> 预编译 `v2.6.0` APK（`full-arm64` / `universal` / `slim`）将随即将发布的 `v2.6.0` GitHub Release 提供；当前最新 Release 仍为 `v2.5.0`。
+### R1 语音前端与网关侧 Silero VAD（`v2.6.0`）
+- **按类分派的关键词处理（v0.33）**：Core 下发的直达指令词（暂停播放/继续播放/下一首/停止播放）仅作为带类别标注的关键词事实转发，**不打开唤醒窗口**——不进入 `listening`、不暂停外部播放、不冲刷预滚缓冲；真正的唤醒词保持经典路径（无意图映射的旧版 Core 保持乐观唤醒，2.5 秒无应答自动回退）。
+- **退下自我听闻守卫**：双否决退下规则（近端占优 + 实测锁定 的消除器信任）先裁决本地退出；被否决的退下不再冲刷，而是携带真实 `self_heard` 判定与 `PlaybackOverlap` 描述符（`play_id` + 同采集时钟区间）上报，让 Core 的 `self_heard_retreat_overlap` 否决首次在本链路可达。
+- **块对齐网关 VAD（`gateway_vad`）**：固定校验的 Silero 模型（使用前先验 sha256）为每个 80 ms 上行块在上行门控**之前**标记各自独立的 `vad_speech` 判定，冲刷的预滚块绝不继承更新的判决。默认 `triggered` 模式仅在语音回合打开时推理（待机 CPU 零增加）；`reduced` / `continuous` 位于 `gateway_vad_mode` 开关之后，并配有 >60 ms 看门狗；v2.6.0 起还可在配机时直接翻转：`tools/provision_r1.py --gateway-vad on|off --gateway-vad-mode triggered|reduced|continuous`（应用状态回读核验）。
+- **全双工单写入方修复**：`mode_set` / `config_apply(duplex)` / 恢复统一走一个带校验的写入方——「重启后陈旧 `duplex_requested:"half"` + 陈旧块哈希」竞态已修复，非法取值直接拒绝而非静默接受。
+- **诚实的 Core `audio_eq` 落地**：网关声明 `config_block_audio_eq`；`off` 映射为真正的 FLAT 原声直通（释放软件 Equalizer/BassBoost），Core 音色按设备所选预设渲染且回执如实说明（`rendering:"device_preset"`、`bands_rendered:false`），应用失败上报 `failed` + `error_code`——绝不谎报确认。
+- **稳定的配机设备 ID 与 AEC 实测工具**：`--device-id` 持久化到系统设置存储，重装不丢（回读核验；不再产生孤儿 `android-rk322x-box-*` 设备行）；开发者专用的 30 秒硬件 AEC 采集三通 + 离线 `tools/aec_erle.py` ERLE 分析（自检从已知 20 dB 合成衰减恢复出 19.94 dB）用实测数据回答硬件 AEC 的所有问题。
+- **轻量 CI**：GitHub Actions 现已在每次 push / PR 上运行 `tools/test_jvm.sh`（15 道 JVM 闸门：11 个测试套件、配机工具自检、AEC 自检、签名守卫）与独立的 API-22 字节码审计。
 
 ### 接入前置条件
 1. **一台运行中的 Home Mate Core（`hm-core`）**：
@@ -104,11 +103,11 @@
 
 | 版本 | 体积 | 内置原生组件 | 适用设备 / 推荐场景 |
 | :--- | :--- | :--- | :--- |
-| **[`full-arm64`（`v2.5.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/HomeMate-Gateway-v2.5.0-full-arm64.apk)** | **~13 MB** | 64 位 `arm64-v8a/libsherpa-onnx-jni.so` + 离线 KWS 模型 + **小瑞像素桌宠** | **现代 64 位安卓手机 / 平板首选**——支持免提离线语音唤醒与小瑞桌宠，体积比通用包小 8 MB |
-| **[`universal`（`hm.apk`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/HomeMate-Gateway-v2.5.0-universal.apk)** | **~21 MB** | 同时含 **64 位 `arm64-v8a` + 32 位 `armeabi-v7a`** 原生库 + 离线 KWS 模型 + **小瑞像素桌宠** | **32 位 86 墙面屏、老旧安卓平板、斐讯 R1，或不确定设备架构时闭眼选它** |
-| **[`slim`（`v2.5.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/HomeMate-Gateway-v2.5.0-slim.apk)** | **~260 KB** | 纯 Java/DEX（不含本地离线唤醒引擎、模型与桌宠素材） | **极轻量纯控制端**——支持全屋切控、文字对话、点击按钮语音与设置，适合存储极紧或不需要随时喊唤醒词的设备 |
+| **[`full-arm64`（`v2.6.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.0/HomeMate-Gateway-v2.6.0-full-arm64.apk)** | **~15 MB** | 64 位 `arm64-v8a/libsherpa-onnx-jni.so` + 离线 KWS 模型 + **小瑞像素桌宠** | **现代 64 位安卓手机 / 平板首选**——支持免提离线语音唤醒与小瑞桌宠，体积比通用包小 8 MB |
+| **[`universal`（`hm.apk`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.0/HomeMate-Gateway-v2.6.0-universal.apk)** | **~23 MB** | 同时含 **64 位 `arm64-v8a` + 32 位 `armeabi-v7a`** 原生库 + 离线 KWS 模型 + **小瑞像素桌宠** | **32 位 86 墙面屏、老旧安卓平板、斐讯 R1，或不确定设备架构时闭眼选它** |
+| **[`slim`（`v2.6.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.0/HomeMate-Gateway-v2.6.0-slim.apk)** | **~365 KB** | 纯 Java/DEX（不含本地离线唤醒引擎、模型与桌宠素材） | **极轻量纯控制端**——支持全屋切控、文字对话、点击按钮语音与设置，适合存储极紧或不需要随时喊唤醒词的设备 |
 
-校验文件：[`SHA256SUMS.txt`（`v2.5.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.5.0/SHA256SUMS.txt)。
+校验文件：[`SHA256SUMS.txt`（`v2.6.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.0/SHA256SUMS.txt)。
 
 ---
 
@@ -119,7 +118,7 @@
 | **主力手机 / 折叠屏 / 闲置废旧安卓手机** | Android 8 ~ 16 | 底部 4-Tab（对话 / 全屋 / 控制台 / 设置）、3D 星云球、免提离线唤醒与播中打断，让旧手机重获新生 |
 | **安卓带屏智能音箱 / 桌面平板** | Android 7 ~ 16 | 横屏左侧导航栏、OLED 纯黑 StandBy 床头时钟、实时对话字幕与全屋控播 |
 | **4 寸 86 墙面智能控制面板（`1:1`）** | Android 6 ~ 11 | 方屏单页紧凑自适应 + 可选 **86 墙面屏桌面常驻模式（Kiosk Launcher）** |
-| **无屏安卓音箱（斐讯 R1 等）** | Android 5.0 (API 21)+ | 前台保活服务、电池优化豁免管理与 24/7 远场语音网关 *（用 `adb install -r hm.apk` 安装 `universal` 版，并通过 `scrcpy` 投屏完成首次配对）*——原生 `device/r1/` 支持（R1 灯效/DSP/EQ 集成、`tools/provision_r1.py` 零 `scrcpy` 一键配置与稳定预配设备 id）随即将发布的 `v2.6.0` 提供 |
+| **无屏安卓音箱（斐讯 R1 等）** | Android 5.0 (API 21)+ | 前台保活服务、电池优化豁免管理与 24/7 远场语音网关 *（用 `python3 tools/provision_r1.py` 一键装机，内置 HTTP 拉包 + `trap '' HUP` 脱机 `pm install`；原厂 R1 请勿直接用前台 `adb install -r`）* |
 
 ---
 

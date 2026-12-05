@@ -207,14 +207,30 @@ public final class GatewayConfig {
     private static final String KEY_KWS_SCORE = "kws_score";
     private static final String KEY_AUTO_START_BOOT = "auto_start_boot";
     private static final String KEY_R1_HOOK_ENABLED = "r1_hook_enabled";
+    private static final String KEY_R1_AMBIENT_LIGHT = "r1_ambient_light";
+    private static final String KEY_R1_AUDIO_REACTIVE = "r1_audio_reactive";
+    private static final String KEY_R1_STOCK_SOUND_EFFECT = "r1_stock_sound_effect";
+    private static final String KEY_R1_AMBIENT_LUMA = "r1_ambient_luma";
+    private static final String KEY_R1_AMBIENT_CHROMA = "r1_ambient_chroma";
+    private static final String KEY_R1_AMBIENT_COLOR = "r1_ambient_color";
+    private static final String KEY_R1_EQ_PRESET = "r1_eq_preset";
+    private static final String KEY_R1_EXTERNAL_STANDBY = "r1_external_standby";
     private static final String KEY_KIOSK_HOME = "kiosk_home_enabled";
     private static final String KEY_UPDATE_SERVER_URL = "update_server_url";
+    private static final String KEY_GATEWAY_VAD_ENABLED = "gateway_vad";
+    private static final String KEY_GATEWAY_VAD_MODE = "gateway_vad_mode";
+
+    /** Settings.Global key of the provisioned semantic id (defined in LocalProvisioningPolicy). */
+    public static final String GLOBAL_SETTING_DEVICE_ID =
+            homes.mymate.gateway.protocol.LocalProvisioningPolicy.GLOBAL_SETTING_DEVICE_ID;
 
     private final SharedPreferences prefs;
     private final PetConfigStore petConfigStore;
+    private final android.content.Context appContext;
 
     public GatewayConfig(Context context) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        this.appContext = context.getApplicationContext();
         this.petConfigStore = new PetConfigStore(new PetConfigStore.KeyValueBackend() {
             @Override
             public String getString(String key, String defValue) {
@@ -673,8 +689,65 @@ public final class GatewayConfig {
         return true;
     }
 
+    /**
+     * {@code true} when {@code value} is a valid provisioned semantic device id. Delegates to
+     * {@link homes.mymate.gateway.protocol.LocalProvisioningPolicy#isValidProvisionedDeviceId}
+     * (the one pure definition; also validated by {@code tools/provision_r1.py --device-id}).
+     */
+    public static boolean isValidProvisionedDeviceId(String value) {
+        return homes.mymate.gateway.protocol.LocalProvisioningPolicy.isValidProvisionedDeviceId(value);
+    }
+
+    /**
+     * Resolves the Hello {@code stable_id}: the PROVISIONED semantic id
+     * ({@code settings put global hm_provision_device_id <id>}, set by
+     * {@code tools/provision_r1.py --device-id}) wins over everything because it survives
+     * reinstall; the prefs value (2.5.1 behaviour) is the fallback when never provisioned.
+     * Delegates to {@link homes.mymate.gateway.protocol.LocalProvisioningPolicy#resolveDeviceId}.
+     */
+    public static String resolveDeviceId(String provisionedGlobal, String prefsValue) {
+        return homes.mymate.gateway.protocol.LocalProvisioningPolicy.resolveDeviceId(provisionedGlobal, prefsValue);
+    }
+
+    private String readProvisionedGlobalDeviceId() {
+        try {
+            return android.provider.Settings.Global.getString(
+                    appContext.getContentResolver(), GLOBAL_SETTING_DEVICE_ID);
+        } catch (Throwable ignored) {
+            // Settings.Global reads need no permission; a failure here just falls back to prefs.
+            return null;
+        }
+    }
+
     public String getDeviceId() {
-        return prefs.getString(KEY_DEVICE_ID, "android-panel-1");
+        String prefsValue = prefs.getString(KEY_DEVICE_ID, "android-panel-1");
+        String resolved = resolveDeviceId(readProvisionedGlobalDeviceId(), prefsValue);
+        if (!resolved.equals(prefsValue) && isValidProvisionedDeviceId(resolved)) {
+            // Mirror once; do not loop the write on every getter call.
+            prefs.edit().putString(KEY_DEVICE_ID, resolved).apply();
+        }
+        return resolved;
+    }
+
+    /** {@code gateway_vad} master switch (default on; mode default is the budget-safe TRIGGERED). */
+    public boolean isGatewayVadEnabled() {
+        return prefs.getBoolean(KEY_GATEWAY_VAD_ENABLED, true);
+    }
+
+    public void setGatewayVadEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_GATEWAY_VAD_ENABLED, enabled).apply();
+    }
+
+    /** {@code gateway_vad_mode}: {@code triggered} (default) | {@code reduced} | {@code continuous}. */
+    public String getGatewayVadMode() {
+        return prefs.getString(KEY_GATEWAY_VAD_MODE,
+                homes.mymate.gateway.protocol.LocalVadEngine.DEFAULT_MODE.id);
+    }
+
+    public void setGatewayVadMode(String mode) {
+        prefs.edit().putString(KEY_GATEWAY_VAD_MODE,
+                homes.mymate.gateway.protocol.LocalVadEngine.Mode.fromId(
+                        mode, homes.mymate.gateway.protocol.LocalVadEngine.DEFAULT_MODE).id).apply();
     }
 
     public String getDeviceModel() {
@@ -945,6 +1018,59 @@ public final class GatewayConfig {
 
     public boolean isR1HookEnabled() {
         return prefs.getBoolean(KEY_R1_HOOK_ENABLED, true);
+    }
+
+    public boolean isR1AmbientLightEnabled() {
+        return prefs.getBoolean(KEY_R1_AMBIENT_LIGHT, true);
+    }
+
+    public void setR1AmbientLightEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_R1_AMBIENT_LIGHT, enabled).apply();
+    }
+
+    public boolean isR1AudioReactiveEnabled() {
+        return prefs.getBoolean(KEY_R1_AUDIO_REACTIVE, true);
+    }
+
+    public void setR1AudioReactiveEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_R1_AUDIO_REACTIVE, enabled).apply();
+    }
+
+    public boolean isR1StockSoundEffectEnabled() {
+        return prefs.getBoolean(KEY_R1_STOCK_SOUND_EFFECT, true);
+    }
+
+    public void setR1StockSoundEffectEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_R1_STOCK_SOUND_EFFECT, enabled).apply();
+    }
+
+    public int getR1AmbientLuma() {
+        return prefs.getInt(KEY_R1_AMBIENT_LUMA, homes.mymate.gateway.device.r1.R1LightingMath.DEFAULT_LUMA_GAIN);
+    }
+
+    public int getR1AmbientChroma() {
+        return prefs.getInt(KEY_R1_AMBIENT_CHROMA, homes.mymate.gateway.device.r1.R1LightingMath.DEFAULT_CHROMA_GAIN);
+    }
+
+    public int getR1AmbientColorRgb() {
+        return prefs.getInt(KEY_R1_AMBIENT_COLOR, homes.mymate.gateway.device.r1.R1LightingMath.DEFAULT_AMBIENT_COLOR_RGB) & 0xFFFFFF;
+    }
+
+    public String getR1EqPresetId() {
+        return prefs.getString(KEY_R1_EQ_PRESET, homes.mymate.gateway.device.r1.R1LightingMath.EqPreset.FLAT.id);
+    }
+
+    public void setR1EqPresetId(String presetId) {
+        prefs.edit().putString(KEY_R1_EQ_PRESET,
+                homes.mymate.gateway.device.r1.R1LightingMath.EqPreset.fromId(presetId).id).apply();
+    }
+
+    public boolean isR1ExternalStandbyEnabled() {
+        return prefs.getBoolean(KEY_R1_EXTERNAL_STANDBY, true);
+    }
+
+    public void setR1ExternalStandbyEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_R1_EXTERNAL_STANDBY, enabled).apply();
     }
 
     public boolean isKioskHomeEnabled() {

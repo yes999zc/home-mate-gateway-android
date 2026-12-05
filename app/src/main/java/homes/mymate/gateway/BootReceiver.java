@@ -36,7 +36,8 @@ public final class BootReceiver extends BroadcastReceiver {
         String action = intent.getAction();
         boolean isStandardBoot = Intent.ACTION_BOOT_COMPLETED.equals(action);
         boolean isQuickBoot = "android.intent.action.QUICKBOOT_POWERON".equals(action);
-        if (!isStandardBoot && !isQuickBoot) {
+        boolean isPackageReplaced = Intent.ACTION_MY_PACKAGE_REPLACED.equals(action);
+        if (!isStandardBoot && !isQuickBoot && !isPackageReplaced) {
             return;
         }
         if (isQuickBoot && SystemClock.elapsedRealtime() > MAX_QUICKBOOT_UPTIME_MS) {
@@ -48,14 +49,16 @@ public final class BootReceiver extends BroadcastReceiver {
             return;
         }
 
-        if (Build.VERSION.SDK_INT >= 35) {
+        if (Build.VERSION.SDK_INT >= 35 && !isPackageReplaced) {
             // Android 15+ prohibits starting microphone/mediaPlayback FGS directly from BOOT_COMPLETED
             postTapToResumeNotification(context, config.getLanguage());
             return;
         }
 
         Intent serviceIntent = new Intent(context, GatewayService.class);
-        serviceIntent.putExtra(GatewayService.EXTRA_FROM_BOOT, true);
+        if (!isPackageReplaced) {
+            serviceIntent.putExtra(GatewayService.EXTRA_FROM_BOOT, true);
+        }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(serviceIntent);

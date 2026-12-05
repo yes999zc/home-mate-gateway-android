@@ -125,6 +125,19 @@ public final class DeviceRoutingPolicy {
     }
 
     /**
+     * Returns {@code true} when {@code host} points to local loopback (standalone on-device Core).
+     * Auto-failover must NEVER defect away from loopback onto a saved remote LAN/NAS Core during
+     * brief local Core restarts or APK upgrades.
+     */
+    public static boolean isLoopbackHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String h = host.trim().toLowerCase(java.util.Locale.US);
+        return "127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h) || "[::1]".equals(h);
+    }
+
+    /**
      * Resolves the remote speaker's reported volume for UI display in Manage-Only mode.
      * Always returns {@code null} for Voice Gateway profiles ({@code !manageOnly}) so the UI
      * never displays a sibling speaker's volume on transient {@code :8932} disconnect.

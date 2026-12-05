@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="homes.mymate.gateway"
-    android:versionCode="452"
-    android:versionName="2.5.0">
+    android:versionCode="459"
+    android:versionName="2.6.0">
 
     <uses-sdk
         android:minSdkVersion="21"
@@ -15,6 +15,7 @@
     <!-- Far-field Microphone Capture & Hardware/Software AEC -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.BLUETOOTH" />
 
     <!-- Persistent 24/7 Gateway Foreground Service, Battery Exemption & Auto-start on Boot -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -78,11 +79,11 @@
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"
-            android:exported="true"
-            android:permission="android.permission.RECEIVE_BOOT_COMPLETED">
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 

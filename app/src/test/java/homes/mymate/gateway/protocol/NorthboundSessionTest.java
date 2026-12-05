@@ -91,6 +91,10 @@ public final class NorthboundSessionTest {
         assertEquals(2L, MiniJson.getLong(hello, "protocol", 0));
         assertEquals(NorthboundSession.GATEWAY_VERSION, MiniJson.getString(hello, "gateway_version", ""));
         assertTrue(!hello.containsKey("auth_token"), "hello without token must omit auth_token");
+        // Contract v0.36: gateway_version_code is additive optional — a session that was never
+        // told its package versionCode omits the field, and Core treats it as null.
+        assertTrue(!hello.containsKey("gateway_version_code"),
+                "hello without a reported versionCode must omit gateway_version_code");
         @SuppressWarnings("unchecked")
         Map<String, Object> dev = (Map<String, Object>) MiniJson.getArray(hello, "devices").get(0);
         List<Object> caps = MiniJson.getArray(dev, "capabilities");
@@ -116,10 +120,37 @@ public final class NorthboundSessionTest {
         assertEquals("aec_disabled", MiniJson.getString(echoHealth, "reason", ""));
         Map<String, Object> cfgState = transport.findLastByType("config_state");
         assertNotNull(cfgState, "config_state must be sent on hello_ack");
-        assertEquals(2L, MiniJson.getArray(cfgState, "blocks").size());
+        // A1 (issue #40): the declared config blocks are kws, duplex AND audio_eq.
+        assertEquals(3L, MiniJson.getArray(cfgState, "blocks").size());
         assertNotNull(MiniJson.getArray(cfgState, "capabilities"), "config_state must include capabilities");
         assertNotNull(MiniJson.getObject(cfgState, "block_schemas"), "config_state must include block_schemas");
         assertNotNull(MiniJson.getObject(cfgState, "bounds"), "config_state must include bounds");
+
+        // Contract v0.36: when the service reports its package versionCode, the hello carries
+        // gateway_version_code as an integer JSON number (Core parses it with as_u64(); a
+        // quoted string would parse as None and the OTA loop would never leave awaiting_reboot).
+        // The string gateway_version stays untouched alongside it.
+        MockTransport vcTransport = new MockTransport();
+        NorthboundSession vcSession = new NorthboundSession(
+                "android-panel-living",
+                "LDY-B5-Panel",
+                NorthboundSession.GATEWAY_VERSION,
+                vcTransport,
+                new NorthboundSession.BaseListener());
+        vcSession.setGatewayVersionCode(455);
+        vcSession.sendHello();
+        assertEquals(1L, vcTransport.sentFrames.size());
+        Map<String, Object> vcHello = vcTransport.sentFrames.get(0);
+        Object vcVal = vcHello.get("gateway_version_code");
+        // MiniJson parses integral JSON numbers as Long; a quoted string would come back as
+        // String and a float as Double — either would break Core's as_u64() parse.
+        assertTrue(vcVal instanceof Long,
+                "gateway_version_code must be an integer JSON number, not a string or float");
+        assertTrue(MiniJson.stringify(vcHello).contains("\"gateway_version_code\":455"),
+                "wire form of gateway_version_code must be a bare number (no quotes)");
+        assertEquals(455L, MiniJson.getLong(vcHello, "gateway_version_code", 0));
+        assertEquals(NorthboundSession.GATEWAY_VERSION,
+                MiniJson.getString(vcHello, "gateway_version", ""));
     }
 
     private static void testMicSessionAndAudioChunkPresence() throws Exception {
@@ -647,8 +678,11 @@ public final class NorthboundSessionTest {
             }
         }
         assertTrue(drainedKwIdx > 0, "keyword must drain strictly after preroll audio_chunk frames");
-        assertEquals(17L, drainedAudioBeforeKw); // 16 preroll + 1 mid-preroll block drained before keyword
-        assertEquals(2L, drainedAudioAfterKw);   // 1 mid-keyword tail block + 1 post-flush live block
+        // Mid-flush capture blocks (liveBlockA/liveBlockB) arrived AFTER wake and must NOT
+        // delay keyword emission: only the 16 pre-wake preroll blocks precede keyword, while
+        // both mid-flush blocks + the post-flush live block follow keyword in strict seq order.
+        assertEquals(16L, drainedAudioBeforeKw);
+        assertEquals(3L, drainedAudioAfterKw);
 
         // 2. MG-P2-03 #1: config_apply_v2 persistence across reconnect + strict `<` stale generation rejection
         tx.sentFrames.clear();

@@ -19,23 +19,74 @@ public final class MediaPlaybackBufferPolicy {
     public static final int MEDIA_REBUFFER_MAX_WAIT_MS = 600;
     public static final int MEDIA_UNDERRUN_LOW_WATER_MS = 40;
 
+    // Low-latency LAN headless speaker profile (RFC1918 LAN / loopback, e.g. Phicomm R1):
+    // slashes AudioTrack ring & prebuffer so local retreat/barge-in stops audio in < 80ms
+    // while keeping ample jitter margin for LAN Wi-Fi streaming.
+    public static final int LAN_MEDIA_BUFFER_MS = 360;
+    public static final int LAN_MEDIA_PREBUFFER_MS = 160;
+    public static final int LAN_MEDIA_PREBUFFER_MAX_WAIT_MS = 320;
+    public static final int LAN_MEDIA_REBUFFER_MS = 140;
+    public static final int LAN_MEDIA_REBUFFER_MAX_WAIT_MS = 300;
+
     private MediaPlaybackBufferPolicy() {
+    }
+
+    /**
+     * Returns true when {@code host} is loopback or an RFC1918 private LAN IPv4 address
+     * (excludes Tailscale CGNAT 100.64.0.0/10 and public/cellular endpoints).
+     */
+    public static boolean isRfc1918OrLoopbackHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String h = host.trim();
+        if (h.isEmpty()) {
+            return false;
+        }
+        if ("localhost".equalsIgnoreCase(h) || "::1".equals(h) || h.startsWith("127.")) {
+            return true;
+        }
+        if (h.startsWith("10.") || h.startsWith("192.168.")) {
+            return true;
+        }
+        if (h.startsWith("172.")) {
+            int dot2 = h.indexOf('.', 4);
+            if (dot2 > 4) {
+                try {
+                    int oct2 = Integer.parseInt(h.substring(4, dot2));
+                    return oct2 >= 16 && oct2 <= 31;
+                } catch (NumberFormatException ignored) {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static int computeAudioTrackBufferBytes(
+            boolean isMedia,
+            int sampleRate,
+            int channels,
+            int minBufBytes) {
+        return computeAudioTrackBufferBytes(isMedia, sampleRate, channels, minBufBytes, false);
     }
 
     /**
      * Computes the frame-aligned {@code AudioTrack} buffer size in bytes.
      *
-     * @param isMedia     true for media streams (music/radio/story), false for low-latency voice TTS
-     * @param sampleRate  PCM sample rate in Hz (defaults to 16000 when <= 0)
-     * @param channels    PCM channel count (clamped to 1 or 2)
-     * @param minBufBytes HAL minimum buffer size from {@code AudioTrack.getMinBufferSize(...)}
+     * @param isMedia       true for media streams (music/radio/story), false for low-latency voice TTS
+     * @param sampleRate    PCM sample rate in Hz (defaults to 16000 when <= 0)
+     * @param channels      PCM channel count (clamped to 1 or 2)
+     * @param minBufBytes   HAL minimum buffer size from {@code AudioTrack.getMinBufferSize(...)}
+     * @param lowLatencyLan true for headless speakers on local RFC1918 LAN / loopback
      * @return frame-aligned buffer size in bytes
      */
     public static int computeAudioTrackBufferBytes(
             boolean isMedia,
             int sampleRate,
             int channels,
-            int minBufBytes) {
+            int minBufBytes,
+            boolean lowLatencyLan) {
         int rate = sampleRate > 0 ? sampleRate : 16000;
         int numCh = channels >= 2 ? 2 : 1;
         int frameBytes = 2 * numCh;
@@ -44,8 +95,10 @@ public final class MediaPlaybackBufferPolicy {
                 : Math.max(4096, (int) (((long) rate * frameBytes) / 10L));
         int desiredBytes;
         if (isMedia) {
-            int mediaTarget = (int) (((long) rate * frameBytes * MEDIA_BUFFER_MS) / 1000L);
-            desiredBytes = Math.max(minBuf * 3, mediaTarget);
+            int targetMs = lowLatencyLan ? LAN_MEDIA_BUFFER_MS : MEDIA_BUFFER_MS;
+            int minMult = lowLatencyLan ? 2 : 3;
+            int mediaTarget = (int) (((long) rate * frameBytes * targetMs) / 1000L);
+            desiredBytes = Math.max(minBuf * minMult, mediaTarget);
         } else {
             int voiceTarget = (int) (((long) rate * frameBytes * VOICE_BUFFER_MS) / 1000L);
             desiredBytes = Math.max(minBuf, voiceTarget);
@@ -53,47 +106,58 @@ public final class MediaPlaybackBufferPolicy {
         return alignUpToFrame(desiredBytes, frameBytes);
     }
 
-    /**
-     * Computes the target in-memory initial prebuffer size in bytes for media streams (480ms),
-     * aligned up to the PCM16 frame size.
-     */
     public static int computeMediaPrebufferBytes(int sampleRate, int channels) {
-        int rate = sampleRate > 0 ? sampleRate : 16000;
-        int numCh = channels >= 2 ? 2 : 1;
-        int frameBytes = 2 * numCh;
-        int rawBytes = (int) (((long) rate * frameBytes * MEDIA_PREBUFFER_MS) / 1000L);
-        return alignUpToFrame(rawBytes, frameBytes);
+        return computeMediaPrebufferBytes(sampleRate, channels, false);
     }
 
     /**
-     * Returns true once the initial media prebuffer should start {@code AudioTrack} and flush to the
-     * DAC: when the 480ms byte target is reached, when EOS has arrived, or when at least one chunk
-     * is buffered and {@link #MEDIA_PREBUFFER_MAX_WAIT_MS} (850ms) has elapsed since chunk #0.
+     * Computes the target in-memory initial prebuffer size in bytes for media streams,
+     * aligned up to the PCM16 frame size.
      */
+    public static int computeMediaPrebufferBytes(int sampleRate, int channels, boolean lowLatencyLan) {
+        int rate = sampleRate > 0 ? sampleRate : 16000;
+        int numCh = channels >= 2 ? 2 : 1;
+        int frameBytes = 2 * numCh;
+        int prebufMs = lowLatencyLan ? LAN_MEDIA_PREBUFFER_MS : MEDIA_PREBUFFER_MS;
+        int rawBytes = (int) (((long) rate * frameBytes * prebufMs) / 1000L);
+        return alignUpToFrame(rawBytes, frameBytes);
+    }
+
     public static boolean shouldFlushMediaPrebuffer(
             long bufferedBytes,
             long targetBytes,
             boolean eosReceived,
             long elapsedSinceFirstChunkMs) {
+        return shouldFlushMediaPrebuffer(bufferedBytes, targetBytes, eosReceived, elapsedSinceFirstChunkMs, false);
+    }
+
+    public static boolean shouldFlushMediaPrebuffer(
+            long bufferedBytes,
+            long targetBytes,
+            boolean eosReceived,
+            long elapsedSinceFirstChunkMs,
+            boolean lowLatencyLan) {
         if (eosReceived) {
             return true;
         }
         if (bufferedBytes <= 0L) {
             return false;
         }
+        int maxWaitMs = lowLatencyLan ? LAN_MEDIA_PREBUFFER_MAX_WAIT_MS : MEDIA_PREBUFFER_MAX_WAIT_MS;
         return bufferedBytes >= targetBytes
-                || elapsedSinceFirstChunkMs >= MEDIA_PREBUFFER_MAX_WAIT_MS;
+                || elapsedSinceFirstChunkMs >= maxWaitMs;
     }
 
-    /**
-     * Computes the target in-memory mid-stream rebuffer size in bytes for media streams (320ms),
-     * aligned up to the PCM16 frame size.
-     */
     public static int computeMediaRebufferBytes(int sampleRate, int channels) {
+        return computeMediaRebufferBytes(sampleRate, channels, false);
+    }
+
+    public static int computeMediaRebufferBytes(int sampleRate, int channels, boolean lowLatencyLan) {
         int rate = sampleRate > 0 ? sampleRate : 16000;
         int numCh = channels >= 2 ? 2 : 1;
         int frameBytes = 2 * numCh;
-        int rawBytes = (int) (((long) rate * frameBytes * MEDIA_REBUFFER_MS) / 1000L);
+        int rebufMs = lowLatencyLan ? LAN_MEDIA_REBUFFER_MS : MEDIA_REBUFFER_MS;
+        int rawBytes = (int) (((long) rate * frameBytes * rebufMs) / 1000L);
         return alignUpToFrame(rawBytes, frameBytes);
     }
 
@@ -133,14 +197,24 @@ public final class MediaPlaybackBufferPolicy {
             long targetBytes,
             boolean eosReceived,
             long elapsedSinceRebufferStartMs) {
+        return shouldFlushMediaRebuffer(bufferedBytes, targetBytes, eosReceived, elapsedSinceRebufferStartMs, false);
+    }
+
+    public static boolean shouldFlushMediaRebuffer(
+            long bufferedBytes,
+            long targetBytes,
+            boolean eosReceived,
+            long elapsedSinceRebufferStartMs,
+            boolean lowLatencyLan) {
         if (eosReceived) {
             return true;
         }
         if (bufferedBytes <= 0L) {
             return false;
         }
+        int maxWaitMs = lowLatencyLan ? LAN_MEDIA_REBUFFER_MAX_WAIT_MS : MEDIA_REBUFFER_MAX_WAIT_MS;
         return bufferedBytes >= targetBytes
-                || elapsedSinceRebufferStartMs >= MEDIA_REBUFFER_MAX_WAIT_MS;
+                || elapsedSinceRebufferStartMs >= maxWaitMs;
     }
 
     private static int alignUpToFrame(int bytes, int frameBytes) {

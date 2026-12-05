@@ -582,7 +582,9 @@ public final class V2OverhaulTest {
             }
         });
 
-        // 1. Honest Hello.capabilities must NOT advertise unimplemented audio_eq/led/acoustics blocks
+        // 1. Honest Hello.capabilities must NOT advertise unimplemented led/acoustics blocks.
+        // A1 (issue #40): config_block_audio_eq IS now implemented (applied through the device
+        // sound pipeline with honest receipts), so it moved from forbidden to required.
         session.sendHello();
         Map<String, Object> hello = tx.frames.get(tx.frames.size() - 1);
         List<Object> devs = MiniJson.getList(hello, "devices");
@@ -591,8 +593,9 @@ public final class V2OverhaulTest {
         List<Object> caps = MiniJson.getList(dev0, "capabilities");
         assertTrue(caps.contains("config_block_kws") && caps.contains("config_block_duplex"),
                 "Hello must advertise supported config blocks");
+        assertTrue(caps.contains("config_block_audio_eq"),
+                "A1: config_block_audio_eq must be advertised (Core #340 delivers audio_eq only to it)");
         assertTrue(!caps.contains("audio_eq") && !caps.contains("led_config")
-                        && !caps.contains("config_block_audio_eq")
                         && !caps.contains("config_block_led")
                         && !caps.contains("config_block_acoustics"),
                 "Hello must not advertise unimplemented blocks: " + caps);
@@ -640,13 +643,23 @@ public final class V2OverhaulTest {
         }
         assertTrue(foundTrackedDuplex, "config_state must preserve data_epoch & operation_id");
 
-        // 3. Unsupported block & fencing failure semantics (retryable=true, no bogus active_hash)
-        session.handleIncomingLine("{\"type\":\"config_apply\",\"block\":\"audio_eq\",\"block_hash\":\"bad-eq\",\"values\":{\"curve\":\"flat\"}}");
+        // 3. Unsupported block & fencing failure semantics (retryable=true, no bogus active_hash).
+        // A1 (issue #40): audio_eq is now a SUPPORTED block, so `led` is the unsupported
+        // representative; audio_eq on a session with no device sound pipeline honestly answers
+        // failed + error_code=audio_eq_unsupported instead of pretending success.
+        session.handleIncomingLine("{\"type\":\"config_apply\",\"block\":\"led\",\"block_hash\":\"bad-led\",\"values\":{\"night_enabled\":true}}");
         Map<String, Object> unsupReceipt = tx.frames.get(tx.frames.size() - 1);
         assertTrue("unsupported".equals(MiniJson.getString(unsupReceipt, "status", "")),
                 "Unsupported block must return status=unsupported");
         assertTrue(!MiniJson.getBoolean(unsupReceipt, "retryable", true),
                 "Unsupported block must be retryable=false");
+
+        session.handleIncomingLine("{\"type\":\"config_apply\",\"block\":\"audio_eq\",\"data_epoch\":1,\"block_hash\":\"bad-eq\",\"values\":{\"curve\":\"flat\"}}");
+        Map<String, Object> eqNoPipelineReceipt = tx.frames.get(tx.frames.size() - 1);
+        assertTrue("failed".equals(MiniJson.getString(eqNoPipelineReceipt, "status", "")),
+                "audio_eq without a device pipeline must FAIL (no fake confirmations)");
+        assertTrue("audio_eq_unsupported".equals(MiniJson.getString(eqNoPipelineReceipt, "error_code", "")),
+                "audio_eq failure must name the reason");
 
         session.handleIncomingLine("{\"type\":\"config_apply\",\"block\":\"duplex\",\"block_hash\":\"rejected-hash\","
                 + "\"expected_state_revision\":9999,\"values\":{\"duplex_requested\":\"half\"}}");
