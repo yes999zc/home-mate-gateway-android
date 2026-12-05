@@ -41,7 +41,23 @@
 | **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.5.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.1) | 核心边缘大脑（`hm-core` + Vue 3 控制台 + 家庭主脑编排） | **必需前置条件**：需先在 NAS / Docker / 电脑或音箱上运行至少一台 `hm-core` |
 | **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.2.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.1) | Linux 统一硬件语音网关（Echo Dot 2 + 小米 LX06 256MB / 128MB） | 家庭硬件音箱节点，可在 Android「全屋」页统一发现与控播 |
 | **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | ESP-IDF 6.1 一仓三板 ESP32-S3 网关（CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏） | 同屋 ESP32-S3 桌面屏与语音终端（WakeNet9、全双工 S2S、`DisplayImage`） |
-| **`yes999zc/home-mate-gateway-android`** *（本仓）* | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | Android 通用自适应零依赖 APK（内置**小瑞像素桌宠**） | 通过局域网或 Tailscale 接入 `hm-core`，兼具远场语音终端 + 全屋中控 |
+| **`yes999zc/home-mate-gateway-android`** *（本仓）* | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | Android 通用自适应零依赖 APK（内置**小瑞像素桌宠**）；原生**斐讯 R1（`device/r1/`）**语音前端与**网关 Silero VAD** 随即将发布的 `v2.6.0` 提供 | 通过局域网或 Tailscale 接入 `hm-core`，兼具远场语音终端 + 全屋中控 |
+
+### 斐讯 R1 智能音箱支持（`device/r1/`）—— 随即将发布的 `v2.6.0` 提供（发布前预告）
+
+对**斐讯 R1 语音音箱**的原生支持（原厂固件、免 Root、首次安装走 **ADB over Wi-Fi**）将随即将发布的 `v2.6.0` 提供——隔离的 `device/r1/` 自适应模块仅在 R1 类硬件上激活（标准安卓手机 / 平板零开销）：
+
+- **R1 硬件适配（`device/r1/` 模块）**：RK3229 单线程 KWS（待机 CPU 约 22%）、15 秒 32 位重载超时、更紧的 pre-AGC 静音底噪门控与局域网低延迟播放缓冲。
+- **复用原厂体验**：复用原厂 `msgcenter` 氛围灯与随乐律动灯效、原厂 DSP 音效、5 段 Harman EQ 预设、顶部实体按键快捷方式，以及原厂 `EchoService` 的 **蓝牙 A2DP Sink + DLNA + AirPlay**（语音音频焦点协同）。
+- **按类关键词处理（v0.33）**：Core 下发的直达指令词（暂停 / 继续 / 下一首 / 停止）以类别标记的关键词事实直接转发，**不打开唤醒窗口**——不进 `listening`、不暂停外部播放器、不冲刷预滚缓冲；真实唤醒词仍走经典路径（无意图表的旧 Core 保持乐观唤醒，2.5 秒无应答自动回退）。
+- **退场自闻守卫**：双否决退场规则（近端占优 + 实测锁定之消除器信任）门控本地退场；被否决的退场以真实 `self_heard` 判定加 `PlaybackOverlap` 描述符（`play_id` + 同采集时钟区间）转发，让 Core 的 `self_heard_retreat_overlap` 否决首次在此链路可达。
+- **块对齐网关 VAD（`gateway_vad`）**：固定 Silero 模型（使用前 sha256 校验）为每 80 ms 上行块打上在上行门控**之前**算出的独立 `vad_speech` 判定，冲刷预滚不再继承更新的判定。默认 `triggered` 模式仅在语音回合开启时推理（待机 CPU 不变）；`reduced` / `continuous` 位于 `gateway_vad_mode` 之后并配 >60 ms 看门狗，还可在配机时经 `tools/provision_r1.py --gateway-vad on|off --gateway-vad-mode triggered|reduced|continuous` 切换（回读校验落地状态）。
+- **诚实的核心 `audio_eq` 落地回执**：网关声明 `config_block_audio_eq` 能力；`off` 映射为真正的 FLAT 直通（释放软件 Equalizer/BassBoost），Core 音色按设备所选预设渲染并给出如实回执（`rendering:"device_preset"`、`bands_rendered:false`），落地失败上报 `failed` + `error_code`——绝不假报成功。
+- **稳定预配设备 id 与 AEC 测量工具**：`--device-id` 经系统设置存储在重装后持久保留（读写校验；不再产生孤儿 `android-rk322x-box-*` 记录）；开发者专用的 30 秒硬件 AEC 采集分流加离线 `tools/aec_erle.py` ERLE 分析（自测从 20 dB 期望恢复 19.94 dB），用测量而非假设回答硬件 AEC 问题。
+- **首次安装与配机脚本**：`tools/provision_r1.py` 一条命令完成零 `scrcpy` 配置——APK 安装、R1 准备、网关配对与 Core 主机配置——并提供 `--skip-install` / `--skip-prep` / `--no-verify` 重跑开关；详细斐讯 R1 接入指南（中 / EN）随 `v2.6.0` 在本仓发布。
+- **单机独立伴侣配对**：可把设备网关指向跑在 R1 本体的**单机独立伴侣核心**——[yes999zc/home-mate](https://github.com/yes999zc/home-mate) 中的 `companion/android-core/` APK 在音箱本体运行 `hm-core`（回环 `:8932`、Web 控制台 `:8930`、零 NAS/零 Docker），经 `provision_r1.py --core-host 127.0.0.1` 配机指向回环。伴侣预编译 APK 随即将发布的 Core `v0.6.0` 提供；伴侣源码现已在该仓公开。
+
+> 预编译 `v2.6.0` APK（`full-arm64` / `universal` / `slim`）将随即将发布的 `v2.6.0` GitHub Release 提供；当前最新 Release 仍为 `v2.5.0`。
 
 ### 接入前置条件
 1. **一台运行中的 Home Mate Core（`hm-core`）**：
@@ -103,7 +119,7 @@
 | **主力手机 / 折叠屏 / 闲置废旧安卓手机** | Android 8 ~ 16 | 底部 4-Tab（对话 / 全屋 / 控制台 / 设置）、3D 星云球、免提离线唤醒与播中打断，让旧手机重获新生 |
 | **安卓带屏智能音箱 / 桌面平板** | Android 7 ~ 16 | 横屏左侧导航栏、OLED 纯黑 StandBy 床头时钟、实时对话字幕与全屋控播 |
 | **4 寸 86 墙面智能控制面板（`1:1`）** | Android 6 ~ 11 | 方屏单页紧凑自适应 + 可选 **86 墙面屏桌面常驻模式（Kiosk Launcher）** |
-| **无屏安卓音箱（斐讯 R1 等）** | Android 5.0 (API 21)+ | 前台保活服务、电池优化豁免管理与 24/7 远场语音网关 *（用 `adb install -r hm.apk` 安装 `universal` 版，并通过 `scrcpy` 投屏完成首次配对）* |
+| **无屏安卓音箱（斐讯 R1 等）** | Android 5.0 (API 21)+ | 前台保活服务、电池优化豁免管理与 24/7 远场语音网关 *（用 `adb install -r hm.apk` 安装 `universal` 版，并通过 `scrcpy` 投屏完成首次配对）*——原生 `device/r1/` 支持（R1 灯效/DSP/EQ 集成、`tools/provision_r1.py` 零 `scrcpy` 一键配置与稳定预配设备 id）随即将发布的 `v2.6.0` 提供 |
 
 ---
 
