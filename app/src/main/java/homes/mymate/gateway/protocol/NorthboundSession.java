@@ -51,6 +51,14 @@ public final class NorthboundSession {
     public static final int WAKE_PREROLL_FLUSH_BLOCKS = 15;     // 1.20s default preroll on wake (preserves full wake phrase + lead-in + onset)
     /** Approximate ring-block spacing used to reconstruct per-block wall clocks at flush time. */
     private static final long PREROLL_BLOCK_APPROX_MS = 80L;
+    /**
+     * Hard total wall-clock budget for synchronous preroll Silero VAD backfill on wake/resume
+     * flush. Prevents slow 32-bit CPUs (e.g. RK3229 R1) from stalling {@code keyword} emission
+     * past the 320 ms multi-room arbitration window; any remaining blocks cleanly keep
+     * {@code vad_speech=null} (Core energy fallback) while post-wake live blocks continue
+     * running neural VAD on the capture thread.
+     */
+    public static final long PREROLL_VAD_BACKFILL_BUDGET_MS = 50L;
     public static final int WAKE_PREROLL_MIN_BLOCKS = 12;       // 960ms minimum wake preroll flush
     public static final int WAKE_PREROLL_MAX_BLOCKS = 20;       // 1.60s maximum wake preroll flush
     private static final long WAKE_UPLINK_GRACE_MS = 12_000L;
@@ -127,6 +135,12 @@ public final class NorthboundSession {
          * {@code activeValues} describe what is REALLY rendered ({@link AudioEqPolicy}).
          */
         AudioEqApplyResult onAudioEqRequested(String curve, List<Object> bands, String source);
+        /**
+         * Core {@code ota_upgrade} command (OTA self-install lane; Core gates on the
+         * {@code ota_self_install} capability). Raw frame values as sent; the OTA manager owns
+         * validation and all {@code ota_progress} reporting — the session never emits it itself.
+         */
+        void onOtaUpgradeRequested(String url, String sha256Hex, long versionCode);
         void onProtocolFrameLog(String direction, String frameType, String rawJson);
     }
 
@@ -150,6 +164,7 @@ public final class NorthboundSession {
         @Override public AudioEqApplyResult onAudioEqRequested(String curve, List<Object> bands, String source) {
             return AudioEqApplyResult.failure("audio_eq_unsupported", "no device sound pipeline attached");
         }
+        @Override public void onOtaUpgradeRequested(String url, String sha256Hex, long versionCode) {}
         @Override public void onProtocolFrameLog(String direction, String frameType, String rawJson) {}
     }
 
@@ -172,6 +187,7 @@ public final class NorthboundSession {
     private volatile long generation = 0;
     private volatile int negotiatedProtocol = PROTOCOL_V2;
     private volatile long clockOffsetMs = 0;
+    private volatile SntpClockSync sntpClockSync = null;
     private volatile long stateRevision = 1;
     private volatile boolean aecActive = false;
     private volatile int aecTailMs = 0;
@@ -204,6 +220,7 @@ public final class NorthboundSession {
     private volatile boolean localOfflineKwsReady = false;
     private volatile boolean prerollFlushInProgress = false;
     private volatile long uplinkOpenUntilMs = 0L;
+    private volatile long prerollVadBackfillBudgetMs = PREROLL_VAD_BACKFILL_BUDGET_MS;
     private final java.util.ArrayDeque<PrerollBlock> idlePrerollRing = new java.util.ArrayDeque<PrerollBlock>(IDLE_PREROLL_CAPACITY_BLOCKS);
     /**
      * {@code gateway_vad} capability: set once the Silero model is verified AND the engine is
@@ -211,6 +228,20 @@ public final class NorthboundSession {
      * before the model finished loading honestly says nothing yet.
      */
     private volatile boolean gatewayVadAdvertised = false;
+    /**
+     * {@code ota_self_install} Hello capability: set once the OTA self-install manager is
+     * attached (dispatch through the device's own loopback adbd). Core gates {@code
+     * ota_upgrade} commands on this capability, mirroring the {@code gateway_vad} pattern.
+     */
+    private volatile boolean otaSelfInstallAdvertised = false;
+    /**
+     * Contract v0.36: machine-readable gateway package versionCode reported in the Hello
+     * ({@code gateway_version_code}, additive optional integer). Core parses it with
+     * {@code as_u64()} and reads it back on the post-install reconnect to derive OTA "done"
+     * — the gateway never sends a done frame. {@code null} = not reported (the field is
+     * omitted and Core treats it as null, matching older gateways).
+     */
+    private volatile Integer gatewayVersionCode;
 
     // Microphone session state
     private volatile boolean micCapturing = false;
@@ -825,18 +856,37 @@ public final class NorthboundSession {
      *
      * @return one verdict per batch entry, in batch order (index-aligned with {@code batch}).
      */
-    private Boolean[] backfillPrerollVadVerdicts(List<PrerollBlock> batch, long nowWallMs) {
+    /** Overrides the preroll VAD backfill time budget in tests ({@code 0} = skip, {@code <0} = unbounded). */
+    public void setPrerollVadBackfillBudgetMsForTest(long budgetMs) {
+        this.prerollVadBackfillBudgetMs = budgetMs;
+    }
+
+    private long computePrerollBackfillDeadlineNanos() {
+        long budgetMs = this.prerollVadBackfillBudgetMs;
+        if (budgetMs == 0L) {
+            return 0L;
+        }
+        if (budgetMs < 0L) {
+            return Long.MAX_VALUE;
+        }
+        return System.nanoTime() + budgetMs * 1_000_000L;
+    }
+
+    private Boolean[] backfillPrerollVadVerdicts(List<PrerollBlock> batch, long nowWallMs, long deadlineNanos) {
         Boolean[] verdicts = new Boolean[batch.size()];
         for (int i = 0; i < batch.size(); i++) {
             verdicts[i] = batch.get(i).vadSpeech;
         }
         LocalVadEngine engine = localVadEngine;
-        if (engine == null || !engine.isReady() || batch.isEmpty()) {
+        if (engine == null || !engine.isReady() || batch.isEmpty() || deadlineNanos == 0L) {
             return verdicts;
         }
         long approxTs = nowWallMs - (long) (batch.size() - 1) * PREROLL_BLOCK_APPROX_MS;
         for (int i = 0; i < batch.size(); i++) {
             if (verdicts[i] == null) {
+                if (deadlineNanos != Long.MAX_VALUE && System.nanoTime() >= deadlineNanos) {
+                    break;
+                }
                 verdicts[i] = engine.scorePrerollBlock(batch.get(i).pcm, approxTs);
             }
             approxTs += PREROLL_BLOCK_APPROX_MS;
@@ -853,6 +903,7 @@ public final class NorthboundSession {
             String wireClass) throws IOException {
         synchronized (uplinkGateLock) {
             final long startCloseEpoch = uplinkGateCloseEpoch.get();
+            final long backfillDeadlineNanos = computePrerollBackfillDeadlineNanos();
             int maxBlocks = computeWakePrerollFlushBlocks(wakeDurMs);
             int sent = 0;
             synchronized (stateLock) {
@@ -868,17 +919,23 @@ public final class NorthboundSession {
                         break;
                     }
                     List<PrerollBlock> batch = new ArrayList<PrerollBlock>();
-                    boolean emitKeywordNow = false;
+                    boolean emitKeywordAfterBatch = false;
                     synchronized (stateLock) {
                         if (uplinkGateCloseEpoch.get() != startCloseEpoch) {
                             break;
                         }
-                        if (!idlePrerollRing.isEmpty()) {
+                        if (!keywordSent) {
+                            // Snapshot only the preroll buffered BEFORE wake, then emit keyword
+                            // immediately after this initial batch so newly captured post-wake
+                            // blocks can NEVER trap keyword emission in a tail-chasing loop.
                             while (!idlePrerollRing.isEmpty()) {
                                 batch.add(idlePrerollRing.pollFirst());
                             }
-                        } else if (!keywordSent) {
-                            emitKeywordNow = true;
+                            emitKeywordAfterBatch = true;
+                        } else if (!idlePrerollRing.isEmpty()) {
+                            while (!idlePrerollRing.isEmpty()) {
+                                batch.add(idlePrerollRing.pollFirst());
+                            }
                         } else {
                             // Both preroll ring AND keyword are completely drained without any
                             // concurrent closeUplinkGateImmediately(): atomically open live uplink.
@@ -887,7 +944,7 @@ public final class NorthboundSession {
                             break;
                         }
                     }
-                    Boolean[] verdicts = backfillPrerollVadVerdicts(batch, nowWallMs);
+                    Boolean[] verdicts = backfillPrerollVadVerdicts(batch, nowWallMs, backfillDeadlineNanos);
                     for (int bi = 0; bi < batch.size(); bi++) {
                         PrerollBlock b = batch.get(bi);
                         if (uplinkGateCloseEpoch.get() != startCloseEpoch) {
@@ -896,7 +953,7 @@ public final class NorthboundSession {
                         sendAudioChunkAndPresence(b.pcm, b.rmsDbfs, b.noiseFloorDbfs, null, verdicts[bi]);
                         sent++;
                     }
-                    if (emitKeywordNow && uplinkGateCloseEpoch.get() == startCloseEpoch) {
+                    if (emitKeywordAfterBatch && uplinkGateCloseEpoch.get() == startCloseEpoch) {
                         sendKwsKeywordFact(keywordHitAfterPreroll, rmsDbfs, selfHeard, wireClass);
                         keywordSent = true;
                     }
@@ -929,6 +986,7 @@ public final class NorthboundSession {
         int cap = Math.max(1, Math.min(IDLE_PREROLL_CAPACITY_BLOCKS, maxBlocks));
         synchronized (uplinkGateLock) {
             final long startCloseEpoch = uplinkGateCloseEpoch.get();
+            final long backfillDeadlineNanos = computePrerollBackfillDeadlineNanos();
             int sent = 0;
             boolean hasBuffered;
             synchronized (stateLock) {
@@ -966,7 +1024,7 @@ public final class NorthboundSession {
                             break;
                         }
                     }
-                    Boolean[] verdicts = backfillPrerollVadVerdicts(batch, nowWallMs);
+                    Boolean[] verdicts = backfillPrerollVadVerdicts(batch, nowWallMs, backfillDeadlineNanos);
                     for (int bi = 0; bi < batch.size(); bi++) {
                         PrerollBlock b = batch.get(bi);
                         if (uplinkGateCloseEpoch.get() != startCloseEpoch) {
@@ -1097,8 +1155,35 @@ public final class NorthboundSession {
         }
     }
 
+    /**
+     * Attaches the user-space SNTP clock offset synchronizer for diagnostics/telemetry.
+     *
+     * <p>Northbound wire timestamps ({@code keyword.ts}, {@code audio_chunk.ts},
+     * {@code near_end_presence.ts_ms}, etc.) MUST remain in the connected Core's clock domain
+     * ({@code time_set} &rarr; {@code clockOffsetMs}), NOT shifted independently by SNTP.
+     * {@code hm-core}'s multi-room {@code Arbiter} already normalizes peer clocks via RTT
+     * ({@code server_time_ms} / {@code sent_at_ms} stamped by each Core's local clock); shifting
+     * only the gateway to UTC while standalone R1 Core remains on its OS clock splits
+     * {@code heard_ms} from {@code server_time_ms} by the OS skew (e.g. 3.54 s &gt;
+     * {@code COALESCE_MS} 2.4 s), causing both peers to reject each other's claims as
+     * {@code other_utterance} and declare dual {@code solo}.
+     */
+    public void setSntpClockSync(SntpClockSync sntpClockSync) {
+        this.sntpClockSync = sntpClockSync;
+    }
+
+    /** Returns the latest valid SNTP UTC offset (diagnostic only), or {@code null} if unsynced. */
+    public Long getSntpClockOffsetMs() {
+        SntpClockSync sntp = this.sntpClockSync;
+        return (sntp != null && sntp.hasValidOffset()) ? Long.valueOf(sntp.getOffsetMs()) : null;
+    }
+
+    public long getEffectiveClockOffsetMs() {
+        return this.clockOffsetMs;
+    }
+
     public long nowMs() {
-        return System.currentTimeMillis() + clockOffsetMs;
+        return System.currentTimeMillis() + getEffectiveClockOffsetMs();
     }
 
     private long nextSeq() {
@@ -1125,6 +1210,13 @@ public final class NorthboundSession {
     }
 
     public static List<String> getDeviceCapabilities(boolean bluetoothSinkSupported, boolean gatewayVad) {
+        return getDeviceCapabilities(bluetoothSinkSupported, gatewayVad, false);
+    }
+
+    public static List<String> getDeviceCapabilities(
+            boolean bluetoothSinkSupported,
+            boolean gatewayVad,
+            boolean otaSelfInstall) {
         List<String> caps = new ArrayList<String>(Arrays.asList(
                 "audio_in",
                 "mic_input",
@@ -1152,6 +1244,11 @@ public final class NorthboundSession {
         if (gatewayVad) {
             caps.add("gateway_vad");
         }
+        // Additive, only when the OTA self-install manager is attached: Core gates ota_upgrade
+        // on this so non-R1 paths (browser download page) stay distinguishable.
+        if (otaSelfInstall) {
+            caps.add("ota_self_install");
+        }
         return caps;
     }
 
@@ -1174,6 +1271,31 @@ public final class NorthboundSession {
 
     public boolean isGatewayVadAdvertised() {
         return gatewayVadAdvertised;
+    }
+
+    /**
+     * {@code ota_self_install} Hello capability (declared the same way as {@code gateway_vad}).
+     * Set by the service once the OTA self-install manager is constructed; Core then gates
+     * {@code ota_upgrade} on it.
+     */
+    public void setOtaSelfInstallAdvertised(boolean advertised) {
+        this.otaSelfInstallAdvertised = advertised;
+    }
+
+    public boolean isOtaSelfInstallAdvertised() {
+        return otaSelfInstallAdvertised;
+    }
+
+    /**
+     * Reports the gateway package's numeric versionCode (Android manifest {@code versionCode},
+     * e.g. 455) so {@link #sendHello} includes the integer field {@code gateway_version_code}.
+     * The service sources it with {@link homes.mymate.gateway.AppUpdater#getCurrentVersionCode}
+     * (the same PackageManager query pattern the updater uses). Core parses it with
+     * {@code as_u64()}: the value must ride the wire as a JSON number, never a quoted string,
+     * or the OTA done-derivation stays unresolved forever.
+     */
+    public void setGatewayVersionCode(int versionCode) {
+        this.gatewayVersionCode = Integer.valueOf(versionCode);
     }
 
     /** Deployed word&rarr;intent snapshot (empty when no Core intents map is deployed). */
@@ -1216,7 +1338,8 @@ public final class NorthboundSession {
     }
 
     public List<String> getActiveCapabilities() {
-        return getDeviceCapabilities(bluetoothSinkSupported, gatewayVadAdvertised);
+        return getDeviceCapabilities(
+                bluetoothSinkSupported, gatewayVadAdvertised, otaSelfInstallAdvertised);
     }
 
     public static String computeCapabilityFingerprint(List<String> caps) {
@@ -1241,6 +1364,13 @@ public final class NorthboundSession {
         frame.put("supported_versions", Arrays.asList(Integer.valueOf(0), Integer.valueOf(2)));
         frame.put("gateway", GATEWAY_NAME);
         frame.put("gateway_version", GATEWAY_VERSION);
+        // Contract v0.36 (additive optional): Core's OTA loop derives "done" from this numeric
+        // readback on the post-install reconnect (parse_hello_version_code -> as_u64). Omitted
+        // when unset so older Cores and hello consumers see exactly the v2.5 shape.
+        Integer vc = this.gatewayVersionCode;
+        if (vc != null) {
+            frame.put("gateway_version_code", vc);
+        }
         frame.put("aec_tail_ms", Integer.valueOf(aecTailMs));
         frame.put("profile_version", PROFILE_VERSION);
         String tok = this.authToken;
@@ -1382,9 +1512,28 @@ public final class NorthboundSession {
             case "config_apply":
                 onConfigApplyFrame(frame);
                 break;
+            case "ota_upgrade":
+                onOtaUpgradeFrame(frame);
+                break;
             default:
+                // Unknown frame types are ignored (protocol-forward compatibility).
                 break;
         }
+    }
+
+    /**
+     * Core {@code ota_upgrade}: {@code {type:"ota_upgrade", url, sha256, version_code}}.
+     * Validation and every {@code ota_progress} event live in the OTA manager; the session only
+     * forwards the raw values. {@code url} is either {@code 127.0.0.1:<core-port>} (standalone:
+     * Core runs on the same R1) or a LAN address (household) — plain HTTP either way.
+     */
+    private void onOtaUpgradeFrame(Map<String, Object> frame) {
+        String url = MiniJson.getString(frame, "url", "");
+        String sha256Hex = MiniJson.getString(frame, "sha256", "");
+        long versionCode = frame.containsKey("version_code")
+                ? MiniJson.getLong(frame, "version_code", -1L)
+                : -1L;
+        listener.onOtaUpgradeRequested(url, sha256Hex, versionCode);
     }
 
     private void onHelloAckFrame(Map<String, Object> frame) throws IOException {
@@ -2535,6 +2684,24 @@ public final class NorthboundSession {
         sendFrame(frame);
     }
 
+    /**
+     * OTA self-install progress event, serialized EXACTLY per the fixed wire contract:
+     * {@code {"type":"ota_progress","stage":"downloading|verifying|installing|failed",
+     * "percent":<0..100 or null>,"error":"<short reason or null>","version_code":<u32 or null>}}.
+     * All four keys are always present; absent information is an explicit JSON null. There is
+     * deliberately no done stage — Core derives completion from the reconnected version_code.
+     */
+    public void sendOtaProgress(String stage, Long percent, String error, Long versionCode)
+            throws IOException {
+        Map<String, Object> frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "ota_progress");
+        frame.put("stage", stage);
+        frame.put("percent", percent);
+        frame.put("error", error);
+        frame.put("version_code", versionCode);
+        sendFrame(frame);
+    }
+
     public void sendKwsReport(String state, String detail) throws IOException {
         sendKwsReport(state, detail, null);
     }
@@ -2881,7 +3048,7 @@ public final class NorthboundSession {
         if (hit == null || hit.keyword == null || hit.keyword.isEmpty()) {
             return;
         }
-        long tsMs = hit.detectedWallMs > 0 ? (hit.detectedWallMs + clockOffsetMs) : nowMs();
+        long tsMs = hit.detectedWallMs > 0 ? (hit.detectedWallMs + getEffectiveClockOffsetMs()) : nowMs();
 
         Map<String, Object> kwFrame = new LinkedHashMap<String, Object>();
         kwFrame.put("type", "keyword");

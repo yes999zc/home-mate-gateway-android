@@ -21,14 +21,34 @@
 1. 通电开机后，长按斐讯 R1 顶部按键约 5 秒进入配网模式。
 2. 使用微信配网小程序将 R1 连入家中 **2.4 GHz Wi-Fi**（需与电脑或 Home Mate Core 处于同一局域网）。
 
-## 第二步：一键自动化装机与配对（零 `scrcpy`）
+## 第二步：一键装机与配对（双击向导 / 1 秒 ADB + 纯 HTTP 安装）
 
-在电脑上运行一键配机脚本（支持自动局域网发现 Phicomm MAC 或手动指定 `--ip`）：
+### 方式一：新手双击向导（推荐，零命令、自动下载最新 APK）
+
+- **macOS**：双击 `tools/install_r1_macos.command`
+- **Windows**：双击 `tools/install_r1_windows.bat`
+- **命令行交互向导**：直接无参运行 `python3 tools/provision_r1.py`（或显式加 `--wizard`）
+
+向导会自动完成局域网扫描发现 R1、询问「单机一体化（免 NAS）」还是「连接局域网已有 Core」、从 GitHub Releases 自动下载并校验 `SHA256SUMS.txt`（可选填 GitHub 镜像加速前缀 `--mirror-prefix`），然后一键安装并启动。
+
+### 方式二：命令行一键装机
 
 ```bash
+# A. 单机一体化（无需 NAS/Docker，自动下载 Core + Gateway 最新 Release，--core-host 自动默认 127.0.0.1）
+python3 tools/provision_r1.py --discover --auto-download --room "书房"
+
+# B. 单机一体化（使用本地已构建 APK，传入 --core-apk 时 --core-host 自动默认 127.0.0.1）
+python3 tools/provision_r1.py \
+  --ip <R1_LAN_IP> \
+  --core-apk ../home-mate/build/android-core/apk/HomeMate-Core-*-android-armeabi-v7a.apk \
+  --gateway-apk build/outputs/apk/HomeMate-Gateway-*-universal.apk \
+  --room "书房"
+
+# C. 连接局域网已有 NAS / Docker Core
 python3 tools/provision_r1.py \
   --ip <R1_LAN_IP> \
   --core-host <CORE_LAN_IP> \
+  --auto-download \
   --room "客厅" \
   --ambient-light on \
   --audio-reactive on \
@@ -36,20 +56,21 @@ python3 tools/provision_r1.py \
   --eq-preset harman_vocal
 ```
 
-如 Core 开启了鉴权，可追加 `--token-file /path/to/core.token` 或 `--token <TOKEN>`。脚本会自动完成：
-1. `adb connect <R1_LAN_IP>:5555` 连接与 3448 / API 22 环境核验；
-2. 仅无损隐藏冲突的云知声云端包（`pm hide`），**完整保留** `launcher`、`EchoService`、`netctl`、`systemtool`；
-3. 设置 Wi-Fi 永不休眠（`wifi_sleep_policy=2`）；
-4. 解析稳定设备 ID 并通过 `adb shell settings put global hm_provision_device_id <id>` 持久化到系统设置存储——重装不丢，网关升级或卸载重装后的每次 Hello 都复用同一稳定 ID。传入 `--device-id <语义化ID>`（仅小写字母/数字/`-`/`_`，最长 64 字符）时原样使用；不传该参数时脚本自动复用已持久化的 ID，或按 wlan0 MAC 派生并持久化 `r1-<MAC 后 6 位十六进制小写>`（ARP 发现的 MAC 兜底）并下发给网关——无需手动传参，同一音箱在重装后仍保持同一身份；
-5. 传入 `--gateway-vad on|off` 和/或 `--gateway-vad-mode triggered|reduced|continuous` 时：在配机时直接翻转网关 Silero VAD 开关与模式（出厂默认保持 **on + `triggered`**；`continuous` 须先完成上述 CPU 预算实测）。网关会即时应用开关并记录应用状态；配机脚本回读该状态，任何不一致直接报错（早于 `v2.6.0` 的 APK 不会上报该状态，此时降级为提示）；
-6. 推送并安装 `HomeMate-Gateway-*-universal.apk`；
-7. 通过受系统 `WRITE_SECURE_SETTINGS` 权限保护的一次性随机 Nonce 注入 Core 地址、房间名、语言与 R1 硬件预设（二次重配不传 `--token` 时自动保留 R1 已保存的鉴权 Token）；
-8. 自动校验 R1 在线状态（未传 `--token` 且 Core 开启鉴权时优雅跳过远程状态轮询），并通过 `PUT /api/v0/device-meta/{id}` 同步房间名（保留原有自定义设备名称）。
+如 Core 开启了鉴权，可追加 `--token-file /path/to/core.token` 或 `--token <TOKEN>`；若设备曾装过不同签名的旧包导致 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`，追加 `--uninstall-on-sig-mismatch` 即可自动卸载冲突旧包并重装（系统级 `hm_provision_device_id` 会保留，重装不丢身份）。
 
-已配机的 R1 如仅需切换 VAD 开关，对同一 Core 主机重新运行配机并只带 VAD 参数即可：
+### 底层安装机制：1 秒 ADB 引导 + 纯 HTTP `BootInstaller`
+
+原厂 R1 的无线 `adbd` 是单线程事件循环，大包推送与前台 `adb install` 极易卡死或掉线。`provision_r1.py` 默认采用 **1 秒 ADB + 纯 HTTP 安装器**架构：
+1. 短暂 `adb connect <R1_LAN_IP>:5555` 完成 3448 / API 22 核验、无损 `pm hide` 冲突云知声包（完整保留 `launcher`、`EchoService`、`netctl`、`systemtool`）、设置 `wifi_sleep_policy=2`、持久化稳定设备 ID（`hm_provision_device_id`，默认复用已有 ID 或按 wlan0 MAC 派生 `r1-<后6位小写>`，也可 `--device-id` 指定）；
+2. 仅通过 ADB 推送约 **25 KB** 的 `tools/firstinstall/hm-dl.dex`，以无竞态父壳 `trap '' HUP` + 双重派生方式在 R1 拉起 `BootInstaller`；
+3. 一旦 R1 通过局域网 HTTP 向宿主机回报 `phase=hello`，脚本**立即执行 `adb disconnect`** 彻底释放单线程 `adbd`；
+4. 后续所有流程 **100% 走纯 HTTP**：支持断点续传（HTTP Range 206）拉取 APK → SHA-256 校验 → `chmod 644` → 顺序执行 `pm install -r`（必要时按 `--uninstall-on-sig-mismatch` 恢复）→ 通过 `WRITE_SECURE_SETTINGS` 一次性 Nonce 注入 Core 地址/房间/语言/VAD/R1 硬件预设 → 拉起 `CoreMainActivity` 与网关进程并做 `ps` 存活核验 → 自清理临时文件；
+5. 脚本结束时默认保持 ADB 断开（除非显式传入 `--keep-adb-connected`），不阻塞后续 Web-OTA；如需对比排障，可通过 `--legacy-adb-install` 回退旧 ADB 推送路径。
+
+已配机的 R1 如仅需切换 VAD 开关（`--gateway-vad on|off`、`--gateway-vad-mode triggered|reduced|continuous`，出厂默认 **on + `triggered`**，`continuous` 须先完成上述 CPU 预算实测），对同一 Core 主机重新运行配机并跳过安装即可：
 
 ```bash
-python3 tools/provision_r1.py --ip <R1_LAN_IP> --core-host <CORE_LAN_IP> \
+python3 tools/provision_r1.py --ip <R1_LAN_IP> --skip-install --core-host <CORE_LAN_IP> \
   --gateway-vad on --gateway-vad-mode reduced
 ```
 
@@ -68,7 +89,7 @@ python3 tools/provision_r1.py --ip <R1_LAN_IP> --r1-control \
 
 ## 单机一体化模式（无需 NAS / Docker）
 
-如希望 R1 单机独立运行 `HM Core + Gateway`，只需额外安装 Home Mate Core 主仓库构建的 **`HomeMate-Core-Android` 独立伴侣包**，并将 `--core-host` 设为 `127.0.0.1` 即可实现零外部服务器独立运行。
+如希望 R1 单机独立运行 `HM Core + Gateway`，直接运行双击向导并选择「单机一体化」，或执行 `python3 tools/provision_r1.py --discover --auto-download --room "书房"`。脚本会自动拉取并安装 Home Mate Core 主仓库发布的 **`HomeMate-Core-Android` 独立伴侣包** 与网关 APK，自动将 `--core-host` 设为 `127.0.0.1` 并拉起 Core。完成后在浏览器打开 `http://<R1_LAN_IP>:8930/` 配置 ASR / LLM / TTS 即可零外部服务器独立运行。
 
 ## 硬件 AEC 实测（开发者工具）
 
@@ -90,6 +111,13 @@ python3 tools/aec_erle.py --dir ./aec-probe
 ```
 
 工具会输出参考有效 80 ms 帧上的硬件 ERLE 中位数/p10/p90、对齐时延、每次发声起始后的收敛时间，以及一条建议判定规则：中位数 >= 15 dB 保留硬件通路；中位数 < 6 dB 视为裸采集（默认启用软件滤波并设 `aec_tail_ms = 64`）；介于两者之间为不确定。若 `mic_raw.wav` 为空，说明 HAL 拒绝并发采集——请改用设计笔记中的 ADB 台架法（硬件 AEC 开/关对比）。
+
+## 原厂 R1 `adbd` 与 Web-OTA 排障
+
+- **请勿在原厂 R1 上使用前台 `adb install -r` 或 `nohup`**：原厂 R1 的 `adbd` 是单线程事件循环，且会话断开时会连带杀死子进程；原厂 Android 5.1.1 上 `nohup` 无效，前台 `adb install -r` 极易卡死超过 5 分钟。安装请统一使用 `tools/provision_r1.py`（内置 1 秒 ADB + 纯 HTTP `BootInstaller`）。
+- **遇到 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`（签名不一致）**：若音箱上已有旧调试签名或其他签名构建的安装包，在 `provision_r1.py` 中追加 `--uninstall-on-sig-mismatch` 即可由 `BootInstaller` 自动卸载旧包并重新安装（稳定设备 ID 保存在系统设置中不会丢失）。
+- **`adbd` 出现 `error: closed` 间歇抖动的自愈方法**：若异常中断的 ADB 会话导致 R1 间歇报 `error: closed`，循环执行 `adb disconnect <R1_LAN_IP>:5555 && adb connect <R1_LAN_IP>:5555` 并用短命令 `adb shell echo alive` 探测，通常 30–60 秒内自愈。
+- **触发 Web-OTA 升级前确保宿主机 ADB 已断开**：由于 `adbd` 单线程且与网关回环 `127.0.0.1:5555` 共享，`provision_r1.py` 现已在 HTTP 握手后及退出时自动执行 `adb disconnect`。如你手动连过 ADB，从网页控制台点击 OTA 升级前请先执行 `adb disconnect <R1_LAN_IP>:5555`。
 
 ## 还原原厂状态
 

@@ -56,7 +56,11 @@ import homes.mymate.gateway.protocol.LocalKwsEngine;
 import homes.mymate.gateway.protocol.LocalVadEngine;
 import homes.mymate.gateway.protocol.MiniJson;
 import homes.mymate.gateway.protocol.NorthboundSession;
+import homes.mymate.gateway.protocol.LoopbackAdbShell;
+import homes.mymate.gateway.protocol.OtaStorage;
+import homes.mymate.gateway.protocol.OtaUpgradeManager;
 import homes.mymate.gateway.protocol.RetreatGuard;
+import homes.mymate.gateway.protocol.SntpClockSync;
 import homes.mymate.gateway.protocol.TranscriptStateStore;
 
 /**
@@ -237,6 +241,12 @@ public final class GatewayService extends Service {
     private LocalVadEngine vadEngine;
     /** Set once the pinned VAD model is verified and the engine published (Hello capability). */
     private volatile boolean gatewayVadReady = false;
+    /**
+     * OTA self-install orchestrator (loopback-adbd lane). Constructed in onCreate; its presence
+     * is what advertises the {@code ota_self_install} Hello capability.
+     */
+    private OtaUpgradeManager otaManager;
+    private SntpClockSync sntpClockSync;
     private HardwareAdapter hardwareAdapter;
     /**
      * Per-class keyword hit executor (issue {@code #40}). The decision is computed pure
@@ -567,6 +577,57 @@ public final class GatewayService extends Service {
         desiredMuted = config.isDesiredMuted();
         acquireWakeLock();
 
+        // OTA self-install (loopback-adbd lane): construction advertises ota_self_install on the
+        // next Hello. Startup sweep of BOTH storage roots runs on the hm-ota worker thread and
+        // resolves any ota.inflight marker left by a previous process BEFORE files are touched.
+        File otaPrimaryRoot = OtaStorage.resolveDownloadRoot(getExternalCacheDir(), getCacheDir());
+        otaManager = new OtaUpgradeManager(
+                otaPrimaryRoot,
+                new File(OtaStorage.STAGE_ROOT_PATH),
+                new OtaUpgradeManager.EventSink() {
+                    @Override
+                    public void onOtaProgress(String stage, Long percent, String error, Long versionCode) {
+                        NorthboundSession s = activeSession;
+                        if (s == null) {
+                            return;
+                        }
+                        try {
+                            s.sendOtaProgress(stage, percent, error, versionCode);
+                        } catch (IOException ignored) {
+                            // Session dropping mid-OTA: Core re-syncs from the reconnect.
+                        }
+                    }
+                },
+                new OtaUpgradeManager.ShellRunner() {
+                    @Override
+                    public String runShell(String command) throws IOException {
+                        // LoopbackAdbShell hard-refuses any target other than 127.0.0.1:5555.
+                        return LoopbackAdbShell.runShell(command);
+                    }
+                },
+                new OtaUpgradeManager.StagePusher() {
+                    @Override
+                    public void pushFile(File localFile, String remotePath, int mode) throws IOException {
+                        // LoopbackAdbShell hard-refuses any target other than 127.0.0.1:5555.
+                        LoopbackAdbShell.syncPush(localFile, remotePath, mode);
+                    }
+                },
+                new OtaUpgradeManager.DiagnosticLog() {
+                    @Override
+                    public void log(String line) {
+                        appendLog("OTA", line);
+                    }
+                });
+        otaManager.onServiceStarted();
+
+        sntpClockSync = new SntpClockSync(new SntpClockSync.DiagnosticLog() {
+            @Override
+            public void log(String line) {
+                appendLog("SNTP", line);
+            }
+        });
+        sntpClockSync.start();
+
         mediaSessionController = new MediaSessionController(this, new MediaSessionController.MediaActionListener() {
             @Override
             public void onMediaPlayPause(boolean currentlyPlaying) {
@@ -771,12 +832,12 @@ public final class GatewayService extends Service {
                 // Gateway Silero VAD (issue #40): the decision is computed for THIS block BEFORE
                 // the uplink gate, so a block buffered in the preroll ring carries its own
                 // verdict when flushed after a KWS trigger. Default mode TRIGGERED runs the
-                // model only while the uplink is actually wanted (idle CPU unchanged).
+                // model only while the uplink is actually open (idle CPU unchanged, and no
+                // scorerLock contention against flushPrerollInternal's bounded backfill).
                 Boolean vadDecision = null;
                 LocalVadEngine vad = vadEngine;
                 if (vad != null && vad.isReady()) {
                     boolean inferenceWanted = session == null
-                            || session.isPrerollFlushInProgressForTest()
                             || session.isUplinkAudioOpen(bargeInUplinkAllowed, nowMs);
                     vadDecision = vad.processBlock(pcm16leBytes, nowMs, inferenceWanted);
                 }
@@ -1089,6 +1150,20 @@ public final class GatewayService extends Service {
         if (floatingPetController != null) {
             floatingPetController.destroy();
             floatingPetController = null;
+        }
+        // OTA self-install: cancel + drop the manager so the hm-ota worker stops promptly
+        // (poll loops exit, the download aborts between reads) and new ota_upgrade frames are
+        // dropped (audit note N3). Kept .part/meta resume on a later retry; the next service
+        // start runs the mandated sweep + marker resolution.
+        OtaUpgradeManager stoppingOta = otaManager;
+        otaManager = null;
+        if (stoppingOta != null) {
+            stoppingOta.cancel();
+        }
+        SntpClockSync stoppingSntp = sntpClockSync;
+        sntpClockSync = null;
+        if (stoppingSntp != null) {
+            stoppingSntp.stop();
         }
         unregisterNetworkCallback();
         stopGatewayLoop();
@@ -3519,6 +3594,18 @@ public final class GatewayService extends Service {
                             }
 
                             @Override
+                            public void onOtaUpgradeRequested(String url, String sha256Hex, long versionCode) {
+                                // Enqueue on the hm-ota worker (never blocks the reader thread);
+                                // validation + busy guard + all ota_progress reporting live there.
+                                OtaUpgradeManager mgr = otaManager;
+                                if (mgr != null) {
+                                    mgr.onCommand(url, sha256Hex, versionCode);
+                                } else {
+                                    appendLog("OTA", "dropped ota_upgrade (manager not constructed)");
+                                }
+                            }
+
+                            @Override
                             public void onProtocolFrameLog(String direction, String frameType, String rawJson) {
                                 if ("audio_chunk".equals(frameType) || "near_end_presence".equals(frameType) || "play_chunk".equals(frameType)) {
                                     return;
@@ -3562,6 +3649,17 @@ public final class GatewayService extends Service {
                     session.setGatewayVadAdvertised(true);
                     session.attachLocalVadEngine(vadEngine);
                 }
+                // ota_self_install rides the Hello whenever the OTA manager exists (constructed
+                // in onCreate); Core gates ota_upgrade on this, same advertisement pattern as
+                // gateway_vad.
+                session.setOtaSelfInstallAdvertised(otaManager != null);
+                // Contract v0.36: the numeric gateway package versionCode rides the Hello
+                // (gateway_version_code, additive optional integer). Core derives OTA "done"
+                // from this readback on the post-install reconnect; without it the loop can
+                // install+reboot but never leaves awaiting_reboot. Same PackageManager query
+                // the updater uses.
+                session.setGatewayVersionCode(AppUpdater.getCurrentVersionCode(this));
+                session.setSntpClockSync(sntpClockSync);
                 activeSession = session;
                 session.sendHello();
 

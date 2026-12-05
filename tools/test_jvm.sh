@@ -12,7 +12,7 @@ TEST_CLASSES="$ROOT_DIR/build/test-classes"
 rm -rf "$PROD_CLASSES" "$TEST_CLASSES"
 mkdir -p "$PROD_CLASSES" "$TEST_CLASSES"
 
-echo "[1/15] Compiling production pure-Java sources (API 22 audited)..."
+echo "[1/19] Compiling production pure-Java sources (API 22 audited)..."
 javac --release 11 \
   -encoding UTF-8 \
   -d "$PROD_CLASSES" \
@@ -37,6 +37,11 @@ javac --release 11 \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/RetreatGuard.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/LocalVadEngine.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/AudioEqPolicy.java" \
+  "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/LoopbackAdbShell.java" \
+  "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/OtaDownloader.java" \
+  "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/OtaStorage.java" \
+  "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/OtaUpgradeManager.java" \
+  "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/SntpClockSync.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/device/r1/R1LightingMath.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/pet/PetVisualState.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/pet/PetPackManifest.java" \
@@ -47,10 +52,10 @@ javac --release 11 \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/pet/PetConfigStore.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/I18n.java"
 
-echo "[2/15] Running Android 5.1 (API 22) static bytecode compatibility audit..."
+echo "[2/19] Running Android 5.1 (API 22) static bytecode compatibility audit..."
 python3 "$ROOT_DIR/tools/check_api22_compat.py" "$PROD_CLASSES"
 
-echo "[3/15] Compiling JVM unit tests..."
+echo "[3/19] Compiling JVM unit tests..."
 javac --release 11 \
   -encoding UTF-8 \
   -cp "$PROD_CLASSES" \
@@ -62,6 +67,8 @@ javac --release 11 \
   "$ROOT_DIR/app/src/test/java/homes/mymate/gateway/protocol/FinalAuditRemediationTest.java" \
   "$ROOT_DIR/app/src/test/java/homes/mymate/gateway/protocol/SecurityAndFunctionalAuditTest.java" \
   "$ROOT_DIR/app/src/test/java/homes/mymate/gateway/protocol/V2312ScanAndMediaBufferTest.java" \
+  "$ROOT_DIR/app/src/test/java/homes/mymate/gateway/protocol/OtaSelfInstallTest.java" \
+  "$ROOT_DIR/app/src/test/java/homes/mymate/gateway/protocol/SntpClockSyncTest.java" \
   "$ROOT_DIR/app/src/test/java/homes/mymate/gateway/pet/PetCoreUnitTest.java" \
   "$ROOT_DIR/app/src/test/java/homes/mymate/gateway/device/r1/R1Phase012UnitTest.java" \
   "$ROOT_DIR/app/src/test/java/homes/mymate/gateway/Phase3UnitTest.java" \
@@ -69,37 +76,43 @@ javac --release 11 \
 
 RUN_CP="$TEST_CLASSES:$PROD_CLASSES"
 
-echo "[4/15] Running NorthboundSessionTest..."
+echo "[4/18] Running NorthboundSessionTest..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.NorthboundSessionTest
 
-echo "[5/15] Running A1VoiceFrontEndTest (per-class keywords, retreat guard, gateway VAD + capability fingerprint, duplex single-writer, audio_eq receipts, provisioned id)..."
+echo "[5/18] Running A1VoiceFrontEndTest (per-class keywords, retreat guard, gateway VAD + capability fingerprint, duplex single-writer, audio_eq receipts, provisioned id)..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.A1VoiceFrontEndTest
 
-echo "[6/15] Running SoftwareAecFilterTest..."
+echo "[6/18] Running SoftwareAecFilterTest..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.SoftwareAecFilterTest
 
-echo "[7/15] Running CoreApiClientTest..."
+echo "[7/18] Running CoreApiClientTest..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.CoreApiClientTest
 
-echo "[8/15] Running Phase3UnitTest..."
+echo "[8/18] Running Phase3UnitTest..."
 java -cp "$RUN_CP" homes.mymate.gateway.Phase3UnitTest
 
-echo "[9/15] Running V2OverhaulTest..."
+echo "[9/18] Running V2OverhaulTest..."
 java -cp "$RUN_CP" homes.mymate.gateway.V2OverhaulTest
 
-echo "[10/15] Running FinalAuditRemediationTest (P1-1, P1-2, P1-3, P1-5, P2-1, P2)..."
+echo "[10/18] Running FinalAuditRemediationTest (P1-1, P1-2, P1-3, P1-5, P2-1, P2)..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.FinalAuditRemediationTest
 
-echo "[11/15] Running V2312ScanAndMediaBufferTest (LAN scan parity + media prebuffer policy)..."
+echo "[11/18] Running V2312ScanAndMediaBufferTest (LAN scan parity + media prebuffer policy)..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.V2312ScanAndMediaBufferTest
 
-echo "[12/15] Running PetCoreUnitTest (Pet Pack Spec v1, arbitrator, gesture state machine & config persistence)..."
+echo "[12/19] Running OtaSelfInstallTest (OTA self-install: SHA-256 + resume, loopback adb codec, state machine, sweeps, wire contract)..."
+java -cp "$RUN_CP" homes.mymate.gateway.protocol.OtaSelfInstallTest
+
+echo "[13/19] Running SntpClockSyncTest (zero-root user-space SNTP offset, RTT/stratum filtering, NorthboundSession timestamp override)..."
+java -cp "$RUN_CP" homes.mymate.gateway.protocol.SntpClockSyncTest
+
+echo "[14/19] Running PetCoreUnitTest (Pet Pack Spec v1, arbitrator, gesture state machine & config persistence)..."
 java -cp "$RUN_CP" homes.mymate.gateway.pet.PetCoreUnitTest
 
-echo "[13/15] Running SecurityAndFunctionalAuditTest (H-1..H-3, M-1, M-2, M-5, M-6)..."
+echo "[14/18] Running SecurityAndFunctionalAuditTest (H-1..H-3, M-1, M-2, M-5, M-6)..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.SecurityAndFunctionalAuditTest
 
-echo "[14/15] Running R1Phase012UnitTest + provision_r1.py room-sync, gateway_vad read-back, P1-4 device-id fallback & 401 self-tests..."
+echo "[15/18] Running R1Phase012UnitTest + provision_r1.py room-sync, gateway_vad read-back, P1-4 device-id fallback & 401 self-tests..."
 java -cp "$RUN_CP" homes.mymate.gateway.device.r1.R1Phase012UnitTest
 python3 - "$ROOT_DIR" <<'PY'
 import http.server, importlib.util, json, os, sys, threading
@@ -237,10 +250,10 @@ finally:
     srv.shutdown()
 PY
 
-echo "[14/15] Running aec_erle.py synthetic-echo self-test (20 dB known cancellation)..."
+echo "[16/18] Running aec_erle.py synthetic-echo self-test (20 dB known cancellation)..."
 python3 -I "$ROOT_DIR/tools/aec_erle.py" --self-test > /dev/null
 
-echo "[15/15] Running P0-1 build_apk.sh --release signing guard self-check..."
+echo "[17/18] Running P0-1 build_apk.sh --release signing guard self-check..."
 SIGN_TMP="$(mktemp -d)"
 trap 'rm -rf "$SIGN_TMP"' EXIT
 touch "$SIGN_TMP/prod.keystore"
@@ -312,3 +325,7 @@ env -u HM_ANDROID_KEYSTORE -u HM_ANDROID_KEY_ALIAS -u HM_ANDROID_KEYSTORE_PASS -
     bash "$ROOT_DIR/tools/build_apk.sh" --validate-signing >/dev/null
 
 echo "PASS: P0-1 build_apk.sh signing guard self-check passed."
+
+echo "[18/18] Running the standalone provision_r1.py suite (audit follow-up wiring)..."
+python3 -I "$ROOT_DIR/tools/test_provision_r1.py"
+echo "PASS: provision_r1 standalone suite (48 checks) passed."

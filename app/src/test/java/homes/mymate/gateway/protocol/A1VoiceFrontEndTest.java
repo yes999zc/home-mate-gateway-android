@@ -633,6 +633,58 @@ public final class A1VoiceFrontEndTest {
                 "scorePrerollBlock honours the watchdog pause");
         assertEquals(1L, slowEngine.stats().skippedPaused, "the paused backfill block is counted");
 
+        // Budget cap: on slow 32-bit CPUs (e.g. RK3229 R1), synchronous preroll VAD backfill must
+        // stop once PREROLL_VAD_BACKFILL_BUDGET_MS is spent so `keyword` is never delayed seconds
+        // past the 320 ms multi-room arbitration window; remaining blocks keep vad_speech omitted.
+        final AtomicInteger budgetedCalls = new AtomicInteger(0);
+        LocalVadEngine budgetedEngine = new LocalVadEngine();
+        budgetedEngine.publish(new LocalVadEngine.Scorer() {
+            @Override
+            public boolean accept(float[] samples, int count) {
+                budgetedCalls.incrementAndGet();
+                try {
+                    Thread.sleep(25L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                return true;
+            }
+
+            @Override public boolean empty() { return true; }
+            @Override public void pop() {}
+            @Override public void flush() {}
+            @Override public void reset() {}
+            @Override public void release() {}
+        });
+        MockTransport txBudget = new MockTransport();
+        NorthboundSession budgetSession = new NorthboundSession(
+                "android-vad-budget", "R1", "2.6.0", txBudget, new NorthboundSession.BaseListener());
+        budgetSession.attachLocalVadEngine(budgetedEngine);
+        budgetSession.handleIncomingLine("{\"type\":\"mic_session\",\"device\":\"android-vad-budget\",\"action\":\"start\"}");
+        budgetSession.setLocalOfflineKwsReady(true);
+        for (int i = 0; i < 15; i++) {
+            assertFalse(budgetSession.sendAudioChunkWithGate(
+                    new byte[2560], -50.0, -70.0, false, now + i * 80L, null, null),
+                    "idle block buffers");
+        }
+        long tStart = System.nanoTime();
+        int budgetFlushed = budgetSession.flushPrerollAndSendKwsKeywordFact(
+                now + 1200L, hit("你好小瑞", "real"), -42.0, false);
+        long elapsedMs = (System.nanoTime() - tStart) / 1_000_000L;
+        // hit("你好小瑞", "real") has wakeDurMs=700ms -> computeWakePrerollFlushBlocks(700)=13.
+        assertEquals(13L, budgetFlushed, "all 13 wake preroll blocks still flush");
+        assertNotNull(txBudget.findLastByType("keyword"), "keyword emitted promptly after bounded backfill");
+        assertTrue(budgetedCalls.get() >= 1 && budgetedCalls.get() <= 4,
+                "budget cap stops slow backfill early (calls=" + budgetedCalls.get() + ")");
+        assertTrue(elapsedMs < 200L,
+                "bounded backfill must keep wake flush well under 200ms (elapsed=" + elapsedMs + "ms)");
+        List<Map<String, Object>> budgetChunks = txBudget.allByType("audio_chunk");
+        assertEquals(13L, budgetChunks.size());
+        assertTrue(Boolean.TRUE.equals(budgetChunks.get(0).get("vad_speech")),
+                "initial scored preroll block carries vad_speech");
+        assertFalse(budgetChunks.get(12).containsKey("vad_speech"),
+                "post-budget preroll block omits vad_speech cleanly for Core energy fallback");
+
         // No engine attached (or not ready): the flush stays byte-identical to pre-P1-2 (nulls kept).
         MockTransport tx2 = new MockTransport();
         NorthboundSession bare = new NorthboundSession(

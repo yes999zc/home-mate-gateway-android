@@ -29,7 +29,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: JVM unit & protocol regression tests (15 gates incl. API 22 audit + signing guard)
+      - name: JVM unit & protocol regression tests (18 gates incl. API 22 audit + signing guard)
         run: ./tools/test_jvm.sh
 
       - name: API 22 bytecode compatibility audit (explicit standalone re-run, production classes)
