@@ -145,6 +145,15 @@
 3. 指导我在 APP 核心卡片中填入家庭配对令牌（或按需开启局域网免密豁免 `lan_gateway_exempt`），并核对 `/api/v0/mode` 中手机设备已在线且灵敏度保持独立的 `0.22 / 3.00`。
 ```
 
+### 提示词 C（斐讯 R1 专享）：1 秒 ADB 纯 HTTP 极速装机与 Web-OTA 维护
+```text
+请帮我将 Home Mate Android 网关 v2.6.0（https://github.com/yes999zc/home-mate-gateway-android）部署到我的斐讯 R1 音箱（192.168.1.60，原厂固件未 Root，已开启 ADB over Wi-Fi）：
+
+1. 下载或构建 `universal` 版 APK（含 32 位 `armeabi-v7a` 与离线唤醒模型）并核验 `SHA256SUMS.txt`；严禁对 R1 原厂单线程 `adbd` 执行前台 `adb install -r` 或大包 `adb push`。
+2. 使用新版「1 秒 ADB + 纯 HTTP BootInstaller」一键装机：`python3 tools/provision_r1.py --ip 192.168.1.60 --device-id r1-study --core-host <NAS_IP 或 127.0.0.1> --room "书房" --apk <universal_apk>`（或引导我双击 `tools/install_r1_macos.command` / `tools/install_r1_windows.bat` 向导；若走单机独立模式一并传入 `--core-apk`）。
+3. 确认装机结束后本机 `adb devices` 无残留连接，核对 `/api/v0/status` 中 `r1-study` 在线、`gateway_vad` 与 Web-OTA 能力就绪（`GET /api/v0/devices/r1-study/ota/status` 返回 `capable=true`），后续升级直接走控制台 Web-OTA 无需再连 ADB。
+```
+
 ### 提示词 B：开发者本地测试与编译签名 APK
 ```text
 请帮我在 `home-mate-gateway-android` 仓库执行本地测试与签名 APK 构建：

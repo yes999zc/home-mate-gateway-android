@@ -145,6 +145,15 @@ Help me connect my Android device (phone / spare old phone / 86 wall panel / sma
 3. Guide me through either pasting my household Bearer token into the Core profile card or enabling `lan_gateway_exempt` for trusted private LAN devices, and confirm the Android device appears online in `/api/v0/mode` with mobile KWS defaults (`0.22 / 3.00`).
 ```
 
+### Prompt C (Phicomm R1) — 1-Second ADB Pure-HTTP Provisioning & Web-OTA
+```text
+Help me deploy Home Mate Android Gateway v2.6.0 (`https://github.com/yes999zc/home-mate-gateway-android`) onto my Phicomm R1 speaker (192.168.1.60, stock unrooted firmware with ADB over Wi-Fi enabled):
+
+1. Download or build the `universal` APK (includes 32-bit `armeabi-v7a` + offline KWS model) and verify `SHA256SUMS.txt`. NEVER run foreground `adb install -r` or large `adb push` against stock R1 single-threaded `adbd`.
+2. Provision with the shipped 1-sec ADB + pure-HTTP BootInstaller: `python3 tools/provision_r1.py --ip 192.168.1.60 --device-id r1-study --core-host <NAS_IP_or_127.0.0.1> --room "Study" --apk <universal_apk>` (or guide me to double-click `tools/install_r1_macos.command` / `tools/install_r1_windows.bat`; pass `--core-apk` too for standalone mode).
+3. Verify `adb devices` has no lingering session after completion, confirm `r1-study` is online in `/api/v0/status` with `gateway_vad` and Web-OTA ready (`GET /api/v0/devices/r1-study/ota/status` reports `capable=true`), and note that future upgrades run over Web-OTA with zero ADB.
+```
+
 ### Prompt B — Build & Verify Signed APKs Locally
 ```text
 Help me test and build the Home Mate Android Universal Gateway APKs locally in `home-mate-gateway-android`:
