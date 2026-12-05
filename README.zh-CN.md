@@ -38,7 +38,7 @@
 
 | 仓库 | 最新版本 | 定位 | 关系 |
 | :--- | :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.5.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.1) | 核心边缘大脑（`hm-core` + Vue 3 控制台 + 家庭主脑编排） | **必需前置条件**：需先在 NAS / Docker / 电脑或音箱上运行至少一台 `hm-core` |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.6.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.0) | 核心边缘大脑（`hm-core` + 关键词类别与自闻证据 + 诚实的每设备音频 EQ + Vue 3 控制台 + 家庭主脑编排 + 独立 `companion/android-core/` 伴侣核心） | **必需前置条件**：需先在 NAS / Docker / 电脑或音箱上运行至少一台 `hm-core` |
 | **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.2.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.1) | Linux 统一硬件语音网关（Echo Dot 2 + 小米 LX06 256MB / 128MB） | 家庭硬件音箱节点，可在 Android「全屋」页统一发现与控播 |
 | **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | ESP-IDF 6.1 一仓三板 ESP32-S3 网关（CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏） | 同屋 ESP32-S3 桌面屏与语音终端（WakeNet9、全双工 S2S、`DisplayImage`） |
 | **`yes999zc/home-mate-gateway-android`** *（本仓）* | [`v2.6.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.0) | Android 通用自适应零依赖 APK（内置**小瑞像素桌宠**、**斐讯 R1 `device/r1/` 自适应支持**与**网关侧 Silero VAD**） | 通过局域网或 Tailscale 接入 `hm-core`，兼具远场语音终端 + 全屋中控 |
