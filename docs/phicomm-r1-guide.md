@@ -16,36 +16,57 @@ This guide covers connecting a **stock unrooted Phicomm R1 (firmware V30.1.1.344
 
 ---
 
-## Step 1: Wi-Fi Setup via WeChat MiniProgram
+## Step 0: Before You Start (Prerequisites & Common Questions)
 
-1. Power on the Phicomm R1 and hold the top button for ~5 seconds to enter Wi-Fi setup mode.
-2. Connect the speaker to your **2.4 GHz LAN Wi-Fi** using the Phicomm Wi-Fi MiniProgram.
+Check these 4 items first to avoid 95% of setup snags:
+
+1. **Stock Firmware & Wi-Fi ADB (No Screen Needed!)**:
+   - **Stock `3448` firmware (Android 5.1.1) exposes Wi-Fi ADB `:5555` by default** once connected to Wi-Fi — no root, no disassembly, no screen required.
+   - **Connecting R1 to Wi-Fi (Phicomm cloud is offline)**: Power on the R1 and hold the top button ~5 seconds until it blinks orange (pairing mode), then use a WeChat Bluetooth R1 Wi-Fi MiniProgram to join your **2.4 GHz Wi-Fi** (R1 does not support 5 GHz; keep PC and R1 on the same router with AP isolation off).
+   - **Second-hand modified ROMs**: As long as the unit runs Android 5.1 with ADB `:5555` reachable on LAN, the wizard can usually install cleanly (it runs read-only checks before changing anything).
+2. **Install 2 Free Tools on Your PC (Windows / macOS)**:
+   - **Python 3**: Download from [python.org/downloads](https://www.python.org/downloads/) (**on Windows, check `Add Python to PATH` at the bottom of the installer!**).
+   - **ADB (`platform-tools`)**:
+     - Windows (PowerShell): `winget install Google.PlatformTools` (open a fresh terminal afterward)
+     - macOS (Terminal): `brew install android-platform-tools`
+3. **Windows Defender Firewall Note**: During installation, `provision_r1.py` starts a temporary local HTTP server on your PC so the R1 can download the APKs over LAN. When Windows prompts **"Windows Defender Firewall has blocked some features of Python"**, check **both Private and Public networks** and click **Allow access** — otherwise the R1 download will time out.
+4. **3 Cloud API Keys Ready (for Web Console Setup)**: Home Mate is a self-hosted voice brain; after install you will enter **LLM + ASR + TTS** keys at `http://<R1_IP>:8930` (copy-paste examples live in [Core README Section 3.9](https://github.com/yes999zc/home-mate/blob/main/README.md#39-first-time-console-setup-llm-asr-tts-s2s-full-duplex--wake-word)).
+
+## Step 1: Download & Extract the R1 One-Click Installer (No `git clone`, No Compiling)
+
+1. Open **[Android Gateway Latest Release (`v2.6.2`)](https://github.com/yes999zc/home-mate-gateway-android/releases/latest)** and download **`HomeMate-R1-Installer-v2.6.2.zip`** (~58 KB).
+2. **Extract the entire ZIP** into a regular folder (e.g. Desktop or Downloads) — **do NOT copy only `.bat` or `provision_r1.py`**, because the script requires `firstinstall/hm-dl.dex` right beside it.
+3. Choose either architecture in Step 1 of the same wizard:
+   - **`[1]` Zero-NAS Standalone All-in-One (Recommended)**: Auto-downloads signed `HomeMate-Core-v0.6.2-android-armeabi-v7a.apk` (from `yes999zc/home-mate`) and `HomeMate-Gateway-v2.6.2-universal.apk` (this repo), running everything on the R1.
+   - **`[2]` Pair to Existing NAS Docker Core (Split Mode)**: Installs only the gateway APK and points it at `<NAS_IP>:8932`.
 
 ## Step 2: One-Click Setup & Provisioning (Double-Click Wizard / 1-Second ADB + Pure-HTTP Installer)
 
-### Option 1: Beginner Double-Click Wizard (Recommended — Zero CLI, Auto-Downloads Latest APKs)
+### Option 1: Beginner Double-Click Wizard (Recommended — Zero CLI, Auto-Downloads Prebuilt Signed APKs)
 
-- **macOS**: Double-click `tools/install_r1_macos.command`
-- **Windows**: Double-click `tools/install_r1_windows.bat`
-- **Terminal Interactive Wizard**: Run `python3 tools/provision_r1.py` with no arguments (or `--wizard`)
+- **Windows**: Double-click **`install_r1_windows.bat`** inside the extracted folder (click Allow on any Firewall prompt)
+- **macOS**: Right-click **`install_r1_macos.command`** → **Open** (Control-click → Open if Gatekeeper warns on first run)
+- **Terminal Interactive Wizard**: Run `python3 provision_r1.py --wizard` inside the extracted folder
 
-The wizard discovers your R1 over LAN, asks whether you want **Standalone All-in-One Mode (No NAS)** or **Existing LAN/NAS Core**, automatically downloads the latest GitHub Release APKs with `SHA256SUMS.txt` verification (supporting optional `--mirror-prefix`), and completes installation and startup automatically.
+> **Auto-discovery (`--discover`) found nothing?** `--discover` inspects your local ARP table, which may be empty for a freshly connected speaker. Check your home router's connected-devices list for `phicomm` / `R1` / `android` and enter that LAN IP directly.
+
+The wizard discovers your R1 over LAN, asks whether you want **Standalone All-in-One Mode (No NAS)** or **Existing LAN/NAS Core**, automatically downloads the latest signed GitHub Release APKs with `SHA256SUMS.txt` verification (supporting optional `--mirror-prefix`), and completes 1-second ADB bootstrap + pure-HTTP installation automatically.
 
 ### Option 2: One-Command CLI Provisioning
 
 ```bash
-# A. Standalone All-in-One (No NAS/Docker — auto-downloads Core + Gateway APKs, defaults --core-host 127.0.0.1)
-python3 tools/provision_r1.py --discover --auto-download --room "Study"
+# A. Standalone All-in-One (Zero NAS — auto-downloads signed Core + Gateway APKs, defaults --core-host 127.0.0.1)
+python3 provision_r1.py --ip <R1_LAN_IP> --auto-download --room "Study"
 
 # B. Standalone All-in-One with local APKs (--core-host automatically defaults to 127.0.0.1 when --core-apk is given)
-python3 tools/provision_r1.py \
+python3 provision_r1.py \
   --ip <R1_LAN_IP> \
-  --core-apk ../home-mate/build/android-core/apk/HomeMate-Core-*-android-armeabi-v7a.apk \
-  --gateway-apk build/outputs/apk/HomeMate-Gateway-*-universal.apk \
+  --core-apk HomeMate-Core-v0.6.2-android-armeabi-v7a.apk \
+  --gateway-apk HomeMate-Gateway-v2.6.2-universal.apk \
   --room "Study"
 
-# C. Connect to an existing LAN / NAS Docker Core
-python3 tools/provision_r1.py \
+# C. Connect to an existing LAN / NAS Docker Core (split mode — gateway APK only)
+python3 provision_r1.py \
   --ip <R1_LAN_IP> \
   --core-host <CORE_LAN_IP> \
   --auto-download \
@@ -74,22 +95,26 @@ python3 tools/provision_r1.py --ip <R1_LAN_IP> --skip-install --core-host <CORE_
   --gateway-vad on --gateway-vad-mode reduced
 ```
 
-## Step 3: Everyday Hardware Control
+## Step 3: Post-Install 3-Step Verification & Everyday Hardware Control
 
-Use the in-app **Settings → Phicomm R1 Hardware** panel, the physical top button, or CLI flags:
+1. Open **`http://<R1_LAN_IP>:8930/`** in any browser on the same Wi-Fi (or `http://<NAS_IP>:8930/` in split mode) and set your household admin password.
+2. Open **Services**, fill in your LLM / ASR / TTS keys, and click **Save → Test connection** until all three show green `✓` (examples in [Core README Section 3.9](https://github.com/yes999zc/home-mate/blob/main/README.md#39-first-time-console-setup-llm-asr-tts-s2s-full-duplex--wake-word)).
+3. Confirm the R1 shows **Online** (green) on **Status**, then speak the default wake word (`你好小瑞`). Future upgrades happen via **Web-OTA** right in the Web Console — zero ADB required.
+
+Everyday lighting, Bluetooth/DLNA/AirPlay standby, and Harman EQ can be toggled via the physical top button (double-click light / triple-click external media / long-press mute) or CLI (R1 has no touchscreen):
 
 ```bash
 # Enable Bluetooth / DLNA / AirPlay standby
-python3 tools/provision_r1.py --ip <R1_LAN_IP> --r1-control --external-media on
+python3 provision_r1.py --ip <R1_LAN_IP> --r1-control --external-media on
 
 # Adjust ambient lighting and Harman EQ preset
-python3 tools/provision_r1.py --ip <R1_LAN_IP> --r1-control \
+python3 provision_r1.py --ip <R1_LAN_IP> --r1-control \
   --ambient-light on --audio-reactive on --eq-preset deep_bass
 ```
 
 ## Standalone All-in-One Mode (No NAS / Docker Needed)
 
-To run both `hm-core` and the Android gateway directly on the Phicomm R1, run the double-click wizard and choose **Standalone All-in-One**, or run `python3 tools/provision_r1.py --discover --auto-download --room "Study"`. The tool automatically downloads and installs both the companion **`HomeMate-Core-Android`** APK and the gateway APK, defaults `--core-host` to `127.0.0.1`, and launches Core. Open `http://<R1_LAN_IP>:8930/` in a browser to configure ASR / LLM / TTS with zero external server required.
+To run both `hm-core` and the Android gateway directly on the Phicomm R1, extract `HomeMate-R1-Installer-v2.6.2.zip`, run the double-click wizard and choose `[1] Standalone All-in-One`, or run `python3 provision_r1.py --ip <R1_LAN_IP> --auto-download --room "Study"`. The tool automatically downloads signed **`HomeMate-Core-v0.6.2-android-armeabi-v7a.apk`** from `yes999zc/home-mate` and the gateway APK, locks `--core-host` to loopback `127.0.0.1`, and launches Core. Open `http://<R1_LAN_IP>:8930/` and complete Step 3 above.
 
 ## Hardware AEC Measurement (Dev Tool)
 
@@ -121,9 +146,11 @@ The tool reports median/p10/p90 hardware ERLE over reference-active 80 ms frames
 
 ## Restoring Stock Software
 
-All stock package changes are 100% reversible:
+All stock package changes are 100% reversible (on standalone units, uninstall both `homes.mymate.gateway` and `homes.mymate.core`):
 
 ```bash
-python3 tools/provision_r1.py --ip <R1_LAN_IP> --restore-stock
+python3 provision_r1.py --ip <R1_LAN_IP> --restore-stock
 adb -s <R1_LAN_IP>:5555 shell "CLASSPATH=/system/framework/pm.jar app_process /system/bin com.android.commands.pm.Pm uninstall homes.mymate.gateway"
+adb -s <R1_LAN_IP>:5555 shell "CLASSPATH=/system/framework/pm.jar app_process /system/bin com.android.commands.pm.Pm uninstall homes.mymate.core"
+adb disconnect <R1_LAN_IP>:5555
 ```

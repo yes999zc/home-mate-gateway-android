@@ -42,9 +42,10 @@ public final class V2312ScanAndMediaBufferTest {
         testMediaPlaybackBufferPolicy();
         testMediaMidStreamRebufferPolicy();
         testPlaybackStreamDriverBehavioralMidStreamRebufferAndStop();
+        testPlaybackStreamDriverInjectedMonotonicClockAndNegativeBase();
         testKwsRetreatDefaultAndConfigApplyRaceGuard();
         testGatewayVersion2315();
-        System.out.println("PASS: All 7 V2312ScanAndMediaBufferTest suites passed.");
+        System.out.println("PASS: All 8 V2312ScanAndMediaBufferTest suites passed.");
     }
 
     private static void testProbeHostFastFailAndLegacy404Fallback() throws Exception {
@@ -917,6 +918,107 @@ public final class V2312ScanAndMediaBufferTest {
         }
     }
 
+    private static void testPlaybackStreamDriverInjectedMonotonicClockAndNegativeBase() throws Exception {
+        // 1. Negative monotonic base ms (-10_000L) + injected Clock drives prebuffer max-wait (850ms)
+        //    without relying on 0L sentinel or wall clock.
+        {
+            final FakeTrackHandle track = new FakeTrackHandle();
+            final RecordingWriterCallbacks cb = new RecordingWriterCallbacks();
+            final PlaybackStreamDriver.StreamState state = new PlaybackStreamDriver.StreamState(
+                    "media-mono-prebuf", "media", true, 22050, 1, 16, track);
+            final AtomicLong fakeMonoMs = new AtomicLong(-10_000L);
+            final AtomicInteger monoCalls = new AtomicInteger(0);
+            final PlaybackStreamDriver.Clock fakeClock = new PlaybackStreamDriver.Clock() {
+                @Override
+                public long monotonicMs() {
+                    int call = monoCalls.incrementAndGet();
+                    // Call 1: first chunk arrives at -10_000L; Call 2: same-chunk elapsed=0;
+                    // Call 3+: empty poll checks elapsed after +900ms (> 850ms prebuffer max-wait).
+                    if (call <= 2) {
+                        return fakeMonoMs.get();
+                    }
+                    return fakeMonoMs.get() + 900L;
+                }
+
+                @Override
+                public void sleep(long millis) {
+                    fakeMonoMs.addAndGet(millis);
+                }
+            };
+            final CountDownLatch playLatch = new CountDownLatch(1);
+            track.onPlayHook = new Runnable() {
+                @Override
+                public void run() {
+                    playLatch.countDown();
+                }
+            };
+            final AtomicReference<PlaybackStreamDriver.RunResult> resRef =
+                    new AtomicReference<PlaybackStreamDriver.RunResult>();
+            Thread wt = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    resRef.set(PlaybackStreamDriver.runWriterLoop(state, cb, fakeClock));
+                }
+            }, "test-driver-mono-prebuf");
+            state.writerThread = wt;
+            wt.start();
+
+            // Small chunk (4410B = 100ms < 480ms target): must record negative firstPrebufferChunkMonoMs
+            // and flush on injected +900ms monotonic delta cleanly.
+            state.chunkQueue.offer(new byte[4410]);
+            assertTrue(playLatch.await(1500L, TimeUnit.MILLISECONDS),
+                    "injected monotonic clock >850ms must flush partial prebuffer even with negative base ms");
+            state.eosReceived = true;
+            state.chunkQueue.offer(PlaybackStreamDriver.StreamState.END_OF_STREAM_SENTINEL);
+            wt.join(1500L);
+            assertTrue(!wt.isAlive(), "writer thread must finish cleanly");
+            assertEquals(4410L, track.writtenBytes.get(), "prebuffered bytes must be written");
+            assertTrue(resRef.get() != null && resRef.get().reachedEos, "must reach EOS cleanly");
+        }
+
+        // 2. Write-stall detection under negative monotonic base ms (-5_000L) with zero Thread.sleep!
+        {
+            final PlaybackStreamDriver.TrackHandle stalledTrack = new PlaybackStreamDriver.TrackHandle() {
+                @Override public void play() {}
+                @Override public void pause() {}
+                @Override public void flush() {}
+                @Override public void stop() {}
+                @Override public void release() {}
+                @Override public int getPlaybackHeadPosition() { return 0; }
+                @Override public int write(byte[] data, int offset, int length) { return 0; }
+            };
+            final RecordingWriterCallbacks cb = new RecordingWriterCallbacks();
+            final PlaybackStreamDriver.StreamState state = new PlaybackStreamDriver.StreamState(
+                    "voice-mono-stall", "voice", false, 16000, 1, 8, stalledTrack);
+            state.trackStarted = true;
+            final AtomicLong fakeMonoMs = new AtomicLong(-5_000L);
+            final PlaybackStreamDriver.Clock fakeClock = new PlaybackStreamDriver.Clock() {
+                @Override
+                public long monotonicMs() {
+                    return fakeMonoMs.get();
+                }
+
+                @Override
+                public void sleep(long millis) {
+                    fakeMonoMs.addAndGet(millis);
+                }
+            };
+            state.chunkQueue.offer(new byte[320]);
+            long wallStartNs = System.nanoTime();
+            PlaybackStreamDriver.RunResult res = PlaybackStreamDriver.runWriterLoop(state, cb, fakeClock);
+            long wallElapsedMs = (System.nanoTime() - wallStartNs) / 1_000_000L;
+
+            assertTrue(res.wasCancelled, "write stall must cancel stream");
+            assertEquals("playback_write_stalled", res.playbackFailedDetail,
+                    "write stall detail must be reported under negative monotonic clock");
+            assertTrue(cb.errorCalls.get() >= 1, "onAudioError must fire on write stall");
+            assertTrue(fakeMonoMs.get() >= -5_000L + PlaybackStreamDriver.DEFAULT_WRITE_STALL_MS,
+                    "fake monotonic clock must advance by writeStallMs");
+            assertTrue(wallElapsedMs < 500L,
+                    "injected fakeClock write-stall test must run without wall-clock sleep, took " + wallElapsedMs + "ms");
+        }
+    }
+
     private static void testKwsRetreatDefaultAndConfigApplyRaceGuard() throws Exception {
         // 1. Default vocabulary must include "退下" as both retreat word and compiled keywords entry
         assertTrue(LocalKwsEngine.DEFAULT_RETREAT_WORDS.contains("退下"),
@@ -1083,8 +1185,8 @@ public final class V2312ScanAndMediaBufferTest {
 
     private static void testGatewayVersion2315() {
         // Historical method name; the assertion tracks the CURRENT shipped gateway version.
-        assertEquals("2.6.1", NorthboundSession.GATEWAY_VERSION, "GATEWAY_VERSION must be 2.6.1");
-        assertTrue(NorthboundSession.GATEWAY_NAME.contains("2.6.1"), "GATEWAY_NAME must include 2.6.1");
+        assertEquals("2.6.2", NorthboundSession.GATEWAY_VERSION, "GATEWAY_VERSION must be 2.6.2");
+        assertTrue(NorthboundSession.GATEWAY_NAME.contains("2.6.2"), "GATEWAY_NAME must include 2.6.2");
     }
 
     private static void assertTrue(boolean cond, String msg) {

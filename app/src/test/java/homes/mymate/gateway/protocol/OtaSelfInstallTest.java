@@ -106,7 +106,11 @@ public final class OtaSelfInstallTest {
         testManagerPollWindowExpiryPreservesMarkerAndSkipsEarlyFailed();
         testManagerDispatchMidStreamEofSkipsDuplicateWhenPmActive();
         testManagerDispatchFinalAttemptMidStreamEofSkipsSweepWhenPmActive();
-        System.out.println("PASS: All 54 OtaSelfInstallTest suites passed.");
+        testManagerPollRc0WithFailureFailsWithSanitizedReason();
+        testDownloaderHttp416CleansPartMetaAndRecoversCleanGet();
+        testDownloader206RangeMismatchBoundedSingleRetry();
+        testManagerStaleMarkerSelfHealsAfterTimeoutWhenPmDeadAndPreservesBusyOnAdbError();
+        System.out.println("PASS: All 58 OtaSelfInstallTest suites passed.");
     }
 
     // ================================================================== sha256 + helpers
@@ -982,14 +986,21 @@ public final class OtaSelfInstallTest {
     // ================================================================== poll parser + template
 
     private static void testPollOutputParserUnit() {
-        // rc file 0 -> success
-        OtaUpgradeManager.InstallResult r = OtaUpgradeManager.parsePollOutput("RC=0\nOUT_BEGIN\n");
+        // Strict P0-1 contract: both RC=0 AND Success (without Failure) required for success.
+        assertNull(OtaUpgradeManager.parsePollOutput("RC=0\nOUT_BEGIN\n"),
+                "RC=0 without Success is inconclusive");
+        assertNull(OtaUpgradeManager.parsePollOutput("RC=\nOUT_BEGIN\nSuccess\n"),
+                "Success without RC=0 is inconclusive");
+        OtaUpgradeManager.InstallResult r = OtaUpgradeManager.parsePollOutput("RC=0\nOUT_BEGIN\nSuccess\n");
         assertNotNull(r);
-        assertTrue(r.success, "rc 0 is success");
-        // Success text even with a lost rc file -> success (the mandate: Success OR rc 0).
-        r = OtaUpgradeManager.parsePollOutput("RC=\nOUT_BEGIN\nSuccess\n");
+        assertTrue(r.success, "RC=0 + Success is success");
+        // P0-1 critical regression: Android 5.1 pm prints Failure [...] while exiting 0 (RC=0).
+        // failureKnown MUST take precedence over RC=0!
+        r = OtaUpgradeManager.parsePollOutput(
+                "RC=0\nOUT_BEGIN\nFailure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\n");
         assertNotNull(r);
-        assertTrue(r.success, "pm.out Success is success");
+        assertTrue(!r.success, "RC=0 + Failure must be failure, never success");
+        assertEquals("install_failed_update_incompatible", r.reason);
         // Nothing yet -> inconclusive (keep polling).
         assertNull(OtaUpgradeManager.parsePollOutput("RC=\nOUT_BEGIN\n"));
         assertNull(OtaUpgradeManager.parsePollOutput(""));
@@ -1110,7 +1121,7 @@ public final class OtaSelfInstallTest {
         // First call (dispatch) succeeds silently; poll commands see rc=0 on the first round.
         // The wrapper snapshots the staged apk's POSIX perms AT DISPATCH TIME to prove the
         // issue-#52 DAC gate (world-readable) held at the exact moment pm would read it.
-        final FakeShell shell = new FakeShell(null, "RC=0\nOUT_BEGIN\n");
+        final FakeShell shell = new FakeShell(null, "RC=0\nOUT_BEGIN\nSuccess\n");
         final AtomicReference<Set<PosixFilePermission>> permsAtDispatch =
                 new AtomicReference<Set<PosixFilePermission>>(null);
         OtaUpgradeManager.ShellRunner snapshotShell = new OtaUpgradeManager.ShellRunner() {
@@ -2164,6 +2175,353 @@ public final class OtaSelfInstallTest {
         server.close();
         deleteRecursively(root);
         deleteRecursively(fallback);
+    }
+
+    private static void testManagerPollRc0WithFailureFailsWithSanitizedReason() throws Exception {
+        // P0-1 regression: Android 5.1 pm prints Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]
+        // and exits 0 (RC=0). Manager poll must emit failed(install_failed:...), NOT succeed.
+        OtaUpgradeManager.InstallResult unit = OtaUpgradeManager.parsePollOutput(
+                "RC=0\nOUT_BEGIN\nFailure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\n");
+        assertNotNull(unit);
+        assertTrue(!unit.success, "unit parser must treat RC=0 + Failure as failure");
+        assertEquals("install_failed_update_incompatible", unit.reason);
+
+        final byte[] content = deterministicBytes(2048, 85);
+        String sha = sha256HexOf(content);
+        FakeHttpServer server = new FakeHttpServer(content, false, false, 0);
+        File root = newTempDir();
+        File fallback = newTempDir();
+        FakeShell shell = new FakeShell(null,
+                "RC=0\nOUT_BEGIN\nFailure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\n");
+        RecordingSink sink = new RecordingSink();
+        OtaUpgradeManager mgr = newManager(root, fallback, sink, shell);
+        mgr.onCommand(server.url("/hm.apk"), sha, 463L);
+
+        sink.awaitStageError("failed",
+                "install_failed:install_failed_update_incompatible", AWAIT_TIMEOUT_MS);
+        assertTrue(!OtaStorage.markerFile(root).exists(), "marker cleared on RC=0 failure");
+        assertTrue(!new File(root, OtaStorage.APK_NAME).exists(), "apk swept on RC=0 failure");
+        server.close();
+        deleteRecursively(root);
+        deleteRecursively(fallback);
+    }
+
+    private static void testDownloaderHttp416CleansPartMetaAndRecoversCleanGet() throws Exception {
+        // P1-4 regression:
+        // (1) HTTP 416 deletes .part/.meta and recovers via a single clean GET without Range.
+        final byte[] content = deterministicBytes(16_384, 86);
+        final String sha = sha256HexOf(content);
+        final List<String> seenRanges = new ArrayList<String>();
+        final java.util.concurrent.atomic.AtomicBoolean failCleanRetry =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final ServerSocket ss = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+        final java.util.concurrent.atomic.AtomicBoolean running =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (running.get()) {
+                    Socket sock = null;
+                    try {
+                        sock = ss.accept();
+                        byte[] buf = new byte[4096];
+                        int n = sock.getInputStream().read(buf);
+                        String text = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+                        String range = null;
+                        for (String line : text.split("\r\n")) {
+                            if (line.toLowerCase(Locale.US).startsWith("range:")) {
+                                range = line.substring(6).trim();
+                            }
+                        }
+                        synchronized (seenRanges) {
+                            seenRanges.add(range);
+                        }
+                        OutputStream out = sock.getOutputStream();
+                        if (range != null) {
+                            out.write(("HTTP/1.1 416 Range Not Satisfiable\r\n"
+                                    + "Content-Range: bytes */" + content.length + "\r\n"
+                                    + "Content-Length: 0\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                        } else if (failCleanRetry.get()) {
+                            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                                    .getBytes(StandardCharsets.UTF_8));
+                        } else {
+                            out.write(("HTTP/1.1 200 OK\r\n"
+                                    + "Content-Length: " + content.length + "\r\n\r\n")
+                                    .getBytes(StandardCharsets.UTF_8));
+                            out.write(content);
+                        }
+                        out.flush();
+                    } catch (IOException ignored) {
+                    } finally {
+                        if (sock != null) {
+                            try { sock.close(); } catch (IOException ignored) {}
+                        }
+                    }
+                }
+            }
+        }, "fake-http-416");
+        t.setDaemon(true);
+        t.start();
+
+        File dir = newTempDir();
+        try {
+            String url = "http://127.0.0.1:" + ss.getLocalPort() + "/hm.apk";
+            writeBytes(new File(dir, OtaStorage.PART_NAME), Arrays.copyOfRange(content, 0, 1000));
+            writeMeta(dir, url, sha, 1000, content.length);
+            OtaDownloader.DownloadResult r = OtaDownloader.download(url, sha, dir, null);
+            assertEquals(sha, r.sha256Hex, "416 recovery download verifies exact SHA");
+            assertTrue(Arrays.equals(content, readFile(new File(dir, OtaStorage.APK_NAME))), "exact bytes");
+            assertTrue(!new File(dir, OtaStorage.PART_NAME).exists(), "part removed after 416 recovery");
+            assertTrue(!new File(dir, OtaStorage.META_NAME).exists(), "meta removed after 416 recovery");
+            synchronized (seenRanges) {
+                assertEquals(2, seenRanges.size(), "416 triggers 1 clean retry");
+                assertEquals("bytes=1000-", seenRanges.get(0));
+                assertNull(seenRanges.get(1));
+            }
+
+            // (2) When clean retry fails (e.g. 404), .part/.meta must stay deleted so next attempt
+            // does not loop on 416.
+            new File(dir, OtaStorage.APK_NAME).delete();
+            failCleanRetry.set(true);
+            synchronized (seenRanges) {
+                seenRanges.clear();
+            }
+            writeBytes(new File(dir, OtaStorage.PART_NAME), Arrays.copyOfRange(content, 0, 1000));
+            writeMeta(dir, url, sha, 1000, content.length);
+            boolean threw = false;
+            try {
+                OtaDownloader.download(url, sha, dir, null);
+            } catch (OtaDownloader.FailureException fe) {
+                threw = true;
+                assertEquals(OtaDownloader.REASON_DOWNLOAD_FAILED, fe.reason);
+            }
+            assertTrue(threw, "416 + 404 clean retry fails");
+            assertTrue(!new File(dir, OtaStorage.PART_NAME).exists(), "part deleted even when retry fails");
+            assertTrue(!new File(dir, OtaStorage.META_NAME).exists(), "meta deleted even when retry fails");
+
+            // (3) resumeFrom == resumeTotal with intact SHA completes immediately without HTTP.
+            failCleanRetry.set(false);
+            synchronized (seenRanges) {
+                seenRanges.clear();
+            }
+            writeBytes(new File(dir, OtaStorage.PART_NAME), content);
+            writeMeta(dir, url, sha, content.length, content.length);
+            OtaDownloader.DownloadResult direct = OtaDownloader.download(
+                    "http://127.0.0.1:1/never-called.apk", sha, dir, null);
+            assertEquals(sha, direct.sha256Hex, "complete .part verified directly");
+            assertEquals(content.length, direct.bytes);
+            assertTrue(Arrays.equals(content, readFile(new File(dir, OtaStorage.APK_NAME))), "renamed apk matches");
+            assertTrue(!new File(dir, OtaStorage.PART_NAME).exists(), "part renamed away");
+            assertTrue(!new File(dir, OtaStorage.META_NAME).exists(), "meta deleted after direct rename");
+
+            // (4) resumeFrom == resumeTotal with corrupt .part resets and downloads cleanly.
+            new File(dir, OtaStorage.APK_NAME).delete();
+            byte[] corrupt = Arrays.copyOf(content, content.length);
+            corrupt[0] ^= (byte) 0xFF;
+            writeBytes(new File(dir, OtaStorage.PART_NAME), corrupt);
+            writeMeta(dir, url, sha, corrupt.length, corrupt.length);
+            OtaDownloader.DownloadResult recovered = OtaDownloader.download(url, sha, dir, null);
+            assertEquals(sha, recovered.sha256Hex, "corrupt full .part restarts and succeeds");
+            synchronized (seenRanges) {
+                assertEquals(1, seenRanges.size(), "corrupt full .part resets before GET");
+                assertNull(seenRanges.get(0), "reset request omits Range");
+            }
+        } finally {
+            running.set(false);
+            ss.close();
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void testDownloader206RangeMismatchBoundedSingleRetry() throws Exception {
+        // P1-4 regression: bounded mock verifying 206 rangeMismatch performs at most 1 clean
+        // GET retry (no infinite retry loop) even when the clean retry also fails to return 200.
+        final byte[] content = deterministicBytes(16_384, 87);
+        final String sha = sha256HexOf(content);
+        final int cut = 4096;
+        final java.util.concurrent.atomic.AtomicInteger reqCount =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        final List<String> seenRanges = new ArrayList<String>();
+        final ServerSocket ss = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                for (int i = 0; i < 4; i++) {
+                    Socket sock = null;
+                    try {
+                        sock = ss.accept();
+                        int idx = reqCount.incrementAndGet();
+                        byte[] buf = new byte[4096];
+                        int n = sock.getInputStream().read(buf);
+                        String text = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+                        String range = null;
+                        for (String line : text.split("\r\n")) {
+                            if (line.toLowerCase(Locale.US).startsWith("range:")) {
+                                range = line.substring(6).trim();
+                            }
+                        }
+                        synchronized (seenRanges) {
+                            seenRanges.add(range);
+                        }
+                        OutputStream out = sock.getOutputStream();
+                        byte[] wrongSlice = Arrays.copyOfRange(content, 500, content.length);
+                        // Both attempt 1 and attempt 2 return 206 (simulating stubborn proxy):
+                        // downloader MUST stop after 2 requests total.
+                        out.write(("HTTP/1.1 206 Partial Content\r\n"
+                                + "Content-Length: " + wrongSlice.length + "\r\n"
+                                + "Content-Range: bytes 500-" + (content.length - 1) + "/" + content.length + "\r\n"
+                                + "X-Attempt: " + idx + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                        out.write(wrongSlice);
+                        out.flush();
+                    } catch (IOException ignored) {
+                        return;
+                    } finally {
+                        if (sock != null) {
+                            try { sock.close(); } catch (IOException ignored) {}
+                        }
+                    }
+                }
+            }
+        }, "fake-http-206-bounded");
+        t.setDaemon(true);
+        t.start();
+
+        File dir = newTempDir();
+        try {
+            String url = "http://127.0.0.1:" + ss.getLocalPort() + "/hm.apk";
+            writeBytes(new File(dir, OtaStorage.PART_NAME), Arrays.copyOfRange(content, 0, cut));
+            writeMeta(dir, url, sha, cut, content.length);
+            boolean threw = false;
+            try {
+                OtaDownloader.download(url, sha, dir, null);
+            } catch (OtaDownloader.FailureException fe) {
+                threw = true;
+                assertEquals(OtaDownloader.REASON_DOWNLOAD_FAILED, fe.reason);
+            }
+            assertTrue(threw, "stubborn 206 on clean retry must fail without looping");
+            assertEquals(2, reqCount.get(), "strictly bounded to 1 ranged + 1 clean retry");
+            synchronized (seenRanges) {
+                assertEquals("bytes=" + cut + "-", seenRanges.get(0));
+                assertNull(seenRanges.get(1));
+            }
+            assertTrue(!new File(dir, OtaStorage.PART_NAME).exists(), "part deleted on bounded 206 failure");
+            assertTrue(!new File(dir, OtaStorage.META_NAME).exists(), "meta deleted on bounded 206 failure");
+        } finally {
+            ss.close();
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void testManagerStaleMarkerSelfHealsAfterTimeoutWhenPmDeadAndPreservesBusyOnAdbError()
+            throws Exception {
+        // P1-5 regression:
+        // (1) Poll window expires (900s in prod, 60ms in fast test): marker preserved while pm may run.
+        // (2) If ADB probe throws IOException, isBusy() MUST stay true (preserve marker).
+        // (3) If ADB probe shows Pm still alive, isBusy() MUST stay true (preserve marker).
+        // (4) If ADB probe succeeds cleanly without Pm and without pm.rc/pm.out, stale marker
+        //     self-heals so the next ota_upgrade command proceeds normally.
+        final byte[] content = deterministicBytes(2048, 88);
+        String sha = sha256HexOf(content);
+        FakeHttpServer server = new FakeHttpServer(content, false, false, 0);
+        File root = newTempDir();
+        File fallback = newTempDir();
+
+        final java.util.concurrent.atomic.AtomicInteger probeMode =
+                new java.util.concurrent.atomic.AtomicInteger(0); // 0=inconclusive, 1=adb io err, 2=pm alive, 3=pm dead
+        final java.util.concurrent.atomic.AtomicInteger secondInstallPolls =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicBoolean secondRun =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        OtaUpgradeManager.ShellRunner shell = new OtaUpgradeManager.ShellRunner() {
+            @Override
+            public synchronized String runShell(String command) throws IOException {
+                if (OtaUpgradeManager.PM_ACTIVE_PROBE_COMMAND.equals(command)) {
+                    int mode = probeMode.get();
+                    if (mode == 1) {
+                        throw new IOException("adb_unreachable:connection_refused");
+                    }
+                    if (mode == 2) {
+                        return "app_process\0/system/bin\0com.android.commands.pm.Pm\0install\n";
+                    }
+                    return "/init\n/system/bin/sh\n";
+                }
+                if (FakeShell.isPoll(command)) {
+                    if (secondRun.get()) {
+                        int n = secondInstallPolls.incrementAndGet();
+                        return n >= 1 ? "RC=0\nOUT_BEGIN\nSuccess\n" : "RC=\nOUT_BEGIN\n";
+                    }
+                    return "RC=\nOUT_BEGIN\n";
+                }
+                return "";
+            }
+        };
+        RecordingSink sink = new RecordingSink();
+        OtaUpgradeManager mgr = new OtaUpgradeManager(
+                root, fallback, sink, shell,
+                new OtaUpgradeManager.DiagnosticLog() { @Override public void log(String line) {} },
+                10L, 60L, 100L);
+        mgr.onCommand(server.url("/hm.apk"), sha, 464L);
+        sink.awaitStage("installing", AWAIT_TIMEOUT_MS, 1);
+        Thread.sleep(160L); // let 60ms poll window finish and release inFlight
+        assertTrue(OtaStorage.markerFile(root).exists(), "marker preserved right after window expiry");
+
+        // Sub-case 1: ADB unreachable -> keep busy and keep marker.
+        probeMode.set(1);
+        mgr.onCommand(server.url("/hm.apk"), sha, 465L);
+        sink.awaitStageError("failed", OtaUpgradeManager.REASON_BUSY, AWAIT_TIMEOUT_MS);
+        assertTrue(OtaStorage.markerFile(root).exists(), "marker preserved when ADB probe fails");
+
+        // Sub-case 2: Pm process still alive -> keep busy and keep marker.
+        probeMode.set(2);
+        mgr.onCommand(server.url("/hm.apk"), sha, 466L);
+        awaitTrue(new java.util.concurrent.Callable<Boolean>() {
+            @Override
+            public Boolean call() {
+                return sink.countStageError("failed", OtaUpgradeManager.REASON_BUSY) >= 2;
+            }
+        }, "busy preserved when pm process is alive");
+        assertTrue(OtaStorage.markerFile(root).exists(), "marker preserved when pm is alive");
+
+        // Sub-case 3: Pm dead & no pm.rc -> stale marker self-heals and new OTA proceeds!
+        probeMode.set(3);
+        secondRun.set(true);
+        mgr.onCommand(server.url("/hm.apk"), sha, 467L);
+        sink.awaitStage("installing", AWAIT_TIMEOUT_MS, 2);
+        awaitTrue(new java.util.concurrent.Callable<Boolean>() {
+            @Override
+            public Boolean call() {
+                return secondInstallPolls.get() >= 1 && !OtaStorage.markerFile(root).exists();
+            }
+        }, "new OTA proceeded after dead-pm marker self-heal");
+
+        // Part B: Verify 900s (DEFAULT_INSTALL_POLL_WINDOW_MS) boundary explicitly on a fresh manager.
+        File root2 = newTempDir();
+        File fallback2 = newTempDir();
+        Map<String, Object> stale900 = new LinkedHashMap<String, Object>();
+        stale900.put("url", server.url("/hm.apk"));
+        stale900.put("sha256", sha);
+        stale900.put("version_code", Long.valueOf(468L));
+        stale900.put("apk_path", new File(root2, OtaStorage.APK_NAME).getAbsolutePath());
+        stale900.put("result_dir", root2.getAbsolutePath());
+        stale900.put("dispatched_at_ms",
+                Long.valueOf(System.currentTimeMillis()
+                        - OtaUpgradeManager.DEFAULT_INSTALL_POLL_WINDOW_MS - 1_000L));
+        OtaStorage.writeMarker(root2, stale900);
+        RecordingSink sink2 = new RecordingSink();
+        secondInstallPolls.set(0);
+        OtaUpgradeManager defaultWinMgr = new OtaUpgradeManager(
+                root2, fallback2, sink2, shell,
+                new OtaUpgradeManager.DiagnosticLog() { @Override public void log(String line) {} });
+        defaultWinMgr.onCommand(server.url("/hm.apk"), sha, 469L);
+        sink2.awaitStage("installing", AWAIT_TIMEOUT_MS, 1);
+        assertEquals(0, sink2.countStageError("failed", OtaUpgradeManager.REASON_BUSY),
+                "900s-expired dead-pm marker must self-heal");
+
+        server.close();
+        deleteRecursively(root);
+        deleteRecursively(fallback);
+        deleteRecursively(root2);
+        deleteRecursively(fallback2);
     }
 
     // ================================================================== helpers

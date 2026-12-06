@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.device.r1;
 
 import android.os.Handler;
@@ -59,7 +61,8 @@ public final class R1LightController {
     private volatile int activeCh1LightId = 0;
     private volatile int activeCh2LightId = 0;
 
-    private long lastReactiveFrameMs = 0L;
+    private boolean hasReactiveFrame = false;
+    private long lastReactiveFrameMonoMs = 0L;
     private int lastSysfsColor = -1;
 
     private final Runnable reassertCh0Task = new Runnable() {
@@ -257,11 +260,12 @@ public final class R1LightController {
         if (!isMusic || !ambientLightEnabled || !audioReactiveEnabled || !musicReactiveAllowed) {
             return;
         }
-        long now = System.currentTimeMillis();
-        if (now - lastReactiveFrameMs < 45L) {
+        long now = System.nanoTime() / 1_000_000L;
+        if (hasReactiveFrame && (now - lastReactiveFrameMonoMs) < 45L) {
             return;
         }
-        lastReactiveFrameMs = now;
+        hasReactiveFrame = true;
+        lastReactiveFrameMonoMs = now;
 
         if (sysfsWritable) {
             int rgb = reactiveState.stepRgb(rmsDbfs, bassDbfs, lumaGain, chromaGain);
@@ -272,7 +276,8 @@ public final class R1LightController {
                     // Stock EchoService PlayerVisualizer(0) owns Channel 0 with smooth 24-bit HSB.
                     return;
                 }
-                if (now - visualizerBridge.getCarrierStartMs() < VISUALIZER_CONFIRM_GRACE_MS) {
+                if (visualizerBridge.hasCarrierStart()
+                        && (now - visualizerBridge.getCarrierStartMs()) < VISUALIZER_CONFIRM_GRACE_MS) {
                     // Allow EchoService NetPlayer4 a brief moment to open light 519 & Visualizer(0).
                     return;
                 }

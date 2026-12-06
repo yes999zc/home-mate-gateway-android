@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.protocol;
 
 import java.io.BufferedReader;
@@ -229,8 +231,8 @@ public final class CoreDiscovery {
             }
 
             byte[] buf = new byte[2048];
-            long deadlineMs = System.currentTimeMillis() + waitMs;
-            while (System.currentTimeMillis() < deadlineMs) {
+            long deadlineNs = startNs + Math.max(0L, (long) waitMs) * 1_000_000L;
+            while ((System.nanoTime() - deadlineNs) < 0L) {
                 try {
                     DatagramPacket reply = new DatagramPacket(buf, buf.length);
                     sock.receive(reply);
@@ -795,10 +797,10 @@ public final class CoreDiscovery {
                 }));
             }
             int batches = (explicitCandidates.size() + poolSize - 1) / poolSize;
-            long deadlineMs = System.currentTimeMillis()
-                    + Math.min(20_000L, batches * (long) effectiveTimeoutMs + 2500L);
+            long deadlineNs = System.nanoTime()
+                    + Math.min(20_000L, batches * (long) effectiveTimeoutMs + 2500L) * 1_000_000L;
             for (Future<DiscoveredCore> f : futures) {
-                long remainingMs = Math.max(1L, deadlineMs - System.currentTimeMillis());
+                long remainingMs = Math.max(1L, (deadlineNs - System.nanoTime()) / 1_000_000L);
                 try {
                     DiscoveredCore c = f.get(remainingMs, TimeUnit.MILLISECONDS);
                     if (c != null) {
@@ -862,7 +864,7 @@ public final class CoreDiscovery {
         ExecutorService explicitPool = null;
         ExecutorService lanPool = null;
         try {
-            long sweepStartMs = System.currentTimeMillis();
+            long sweepStartNs = System.nanoTime();
             List<Future<DiscoveredCore>> explicitFutures = new ArrayList<Future<DiscoveredCore>>(explicitCandidates.size());
             int explicitThreads = 0;
             if (!explicitCandidates.isEmpty()) {
@@ -897,10 +899,10 @@ public final class CoreDiscovery {
 
             if (!explicitFutures.isEmpty()) {
                 int explicitBatches = (explicitCandidates.size() + explicitThreads - 1) / explicitThreads;
-                long explicitDeadlineMs = sweepStartMs
-                        + Math.min(15_000L, explicitBatches * (long) remoteTimeoutMs + 2500L);
+                long explicitDeadlineNs = sweepStartNs
+                        + Math.min(15_000L, explicitBatches * (long) remoteTimeoutMs + 2500L) * 1_000_000L;
                 for (Future<DiscoveredCore> f : explicitFutures) {
-                    long remainingMs = Math.max(1L, explicitDeadlineMs - System.currentTimeMillis());
+                    long remainingMs = Math.max(1L, (explicitDeadlineNs - System.nanoTime()) / 1_000_000L);
                     try {
                         DiscoveredCore c = f.get(remainingMs, TimeUnit.MILLISECONDS);
                         if (c != null) {
@@ -913,10 +915,10 @@ public final class CoreDiscovery {
 
             if (!lanFutures.isEmpty()) {
                 int lanBatches = (lanSweepCandidates.size() + lanThreads - 1) / lanThreads;
-                long lanDeadlineMs = sweepStartMs
-                        + Math.min(12_000L, lanBatches * (long) lanTimeoutMs + 2000L);
+                long lanDeadlineNs = sweepStartNs
+                        + Math.min(12_000L, lanBatches * (long) lanTimeoutMs + 2000L) * 1_000_000L;
                 for (Future<DiscoveredCore> f : lanFutures) {
-                    long remainingMs = Math.max(1L, lanDeadlineMs - System.currentTimeMillis());
+                    long remainingMs = Math.max(1L, (lanDeadlineNs - System.nanoTime()) / 1_000_000L);
                     try {
                         DiscoveredCore c = f.get(remainingMs, TimeUnit.MILLISECONDS);
                         if (c != null) {
@@ -986,10 +988,10 @@ public final class CoreDiscovery {
                     }));
                 }
                 int batches = (nextTargets.size() + poolSize - 1) / poolSize;
-                long deadlineMs = System.currentTimeMillis()
-                        + Math.min(15_000L, batches * (long) remoteTimeoutMs + 1500L);
+                long deadlineNs = System.nanoTime()
+                        + Math.min(15_000L, batches * (long) remoteTimeoutMs + 1500L) * 1_000_000L;
                 for (Future<DiscoveredCore> f : futures) {
-                    long remainingMs = Math.max(1L, deadlineMs - System.currentTimeMillis());
+                    long remainingMs = Math.max(1L, (deadlineNs - System.nanoTime()) / 1_000_000L);
                     try {
                         DiscoveredCore c = f.get(remainingMs, TimeUnit.MILLISECONDS);
                         if (c != null) {

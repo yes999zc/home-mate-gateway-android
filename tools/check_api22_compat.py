@@ -29,6 +29,13 @@ HAZARDS = [
     ("Process.waitFor(long,TimeUnit)", re.compile(r"java/lang/Process\.waitFor:\(J")),
     ("Process.destroyForcibly", re.compile(r"java/lang/Process\.destroyForcibly")),
     ("Objects.requireNonNullElse", re.compile(r"java/util/Objects\.requireNonNullElse")),
+    ("Buffer covariant return (API 29+)", re.compile(r"java/nio/(?:Byte|Char|Short|Int|Long|Float|Double)Buffer\.(?:flip|position|limit|clear|rewind|mark|reset):\(.*\)Ljava/nio/(?:Byte|Char|Short|Int|Long|Float|Double)Buffer;")),
+    ("List.of / List.copyOf", re.compile(r"java/util/List\.(?:of|copyOf):")),
+    ("Map.of / Map.ofEntries / Map.copyOf", re.compile(r"java/util/Map\.(?:of|ofEntries|copyOf):")),
+    ("Set.of / Set.copyOf", re.compile(r"java/util/Set\.(?:of|copyOf):")),
+    ("String.join", re.compile(r"java/lang/String\.join:")),
+    ("Map.putIfAbsent", re.compile(r"java/util/Map\.putIfAbsent:")),
+    ("File.toPath", re.compile(r"java/io/File\.toPath:")),
 ]
 
 

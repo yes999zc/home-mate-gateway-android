@@ -10,7 +10,7 @@ This repository is free and open-source software licensed under the **GNU Affero
 
 ## 2. Northbound v2 Gateway Protocol Specification Exception (`Apache-2.0`)
 
-The Home Mate Northbound v2 Device Gateway protocol definitions in `app/src/main/java/homes/mymate/gateway/protocol/` and protocol specification documents are additionally licensed under the **Apache License, Version 2.0** (see [`LICENSE-PROTOCOL-APACHE-2.0`](LICENSE-PROTOCOL-APACHE-2.0)), enabling independent clients and gateways to interoperate over the protocol without AGPL-3.0 copyleft obligations.
+The Home Mate Northbound v2 Device Gateway pure wire-frame definitions in `app/src/main/java/homes/mymate/gateway/protocol/NorthboundFrames.java` and protocol specification documents (such as [`docs/pet-pack-spec-v1.md`](docs/pet-pack-spec-v1.md)) are additionally licensed under the **Apache License, Version 2.0** (see [`LICENSE-PROTOCOL-APACHE-2.0`](LICENSE-PROTOCOL-APACHE-2.0)), enabling independent clients and gateways to interoperate over the protocol without AGPL-3.0 copyleft obligations. All core runtime implementations — including `NorthboundSession`, `LocalKwsEngine`, `LocalVadEngine`, `OtaUpgradeManager`, `OtaDownloader`, `LoopbackAdbShell`, `PlaybackStreamDriver`, `SoftwareAecFilter`, and all remaining application/gateway source files — remain licensed strictly under **`AGPL-3.0-only`**.
 
 ## 3. Commercial OEM & Closed-Source Licensing
 

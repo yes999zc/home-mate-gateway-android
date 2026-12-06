@@ -16,36 +16,57 @@
 
 ---
 
-## 第一步：微信小程序配网
+## 第零步：开始前必看（前置条件与常见疑问）
 
-1. 通电开机后，长按斐讯 R1 顶部按键约 5 秒进入配网模式。
-2. 使用微信配网小程序将 R1 连入家中 **2.4 GHz Wi-Fi**（需与电脑或 Home Mate Core 处于同一局域网）。
+动手前先确认以下 4 件事，能避开 95% 的卡点：
+
+1. **R1 固件与 ADB 说明（无屏音箱不用手动开 ADB！）**：
+   - **原厂 3448 固件（Android 5.1.1）连上 Wi-Fi 后默认已开放局域网 ADB `:5555` 端口**，无需 Root、无需拆机、无需接屏幕。
+   - **怎么给 R1 配网（斐讯官方 App 已停服）**：通电开机后长按顶部按键约 5 秒进入配网模式（橙灯慢闪），在微信搜索「斐讯R1配网」蓝牙配网小程序，将 R1 连入家里的 **2.4 GHz Wi-Fi**（R1 不支持 5 GHz，且必须与电脑在同一路由器下、关闭 AP 隔离）。
+   - **闲鱼买的官改 / 魔改版 R1 能不能用？** 只要系统仍基于原厂 Android 5.1 且局域网 `:5555` 端口可连，通常可直接安装；如不确定，直接运行向导探测即可（脚本只做只读检测后再询问确认）。
+2. **电脑端提前装好 2 个免费工具（Windows / macOS）**：
+   - **Python 3**：前往 [python.org/downloads](https://www.python.org/downloads/) 安装（**Windows 安装向导底部务必勾选 `Add Python to PATH`**）。
+   - **ADB（Android Platform Tools）**：
+     - Windows（PowerShell）：`winget install Google.PlatformTools`（装完请重开命令窗口）
+     - macOS（终端）：`brew install android-platform-tools`
+3. **Windows 防火墙必看提醒**：安装过程中向导会在电脑开启临时局域网 HTTP 服务，让 R1 拉取安装包。Windows 弹出 **「Windows Defender 防火墙已阻止 Python 的部分功能」** 时，**务必勾选「专用网络」和「公用网络」并点击「允许访问」**，否则 R1 下载安装包必超时。
+4. **提前备好 3 组云端 API Key（装完后在网页填）**：Home Mate 是本地自托管语音大脑，装完后需在 `http://<R1_IP>:8930` 填写 **LLM（大模型）+ ASR（语音识别）+ TTS（语音合成）** 密钥（例如 DeepSeek + 硅基流动 + 火山豆包，详见 [主仓 3.9 节控制台配置表](https://github.com/yes999zc/home-mate/blob/main/README.zh-CN.md#39-首次控制台配置llm--asr--tts--s2s-全双工与唤醒词速查)）。
+
+## 第一步：下载并解压 R1 小白一键安装包（无需 `git clone`、无需编译）
+
+1. 打开 **[Android 网关最新 Release（`v2.6.2`）](https://github.com/yes999zc/home-mate-gateway-android/releases/latest)**，下载 **`HomeMate-R1-Installer-v2.6.2.zip`**（约 58 KB）。
+2. **完整解压整个压缩包**到一个普通目录（如桌面或下载目录）——**切勿只单独拖出 `.bat` 或 `provision_r1.py`**，脚本强依赖同目录的 `firstinstall/hm-dl.dex`。
+3. 两种部署架构任选（同一向导第 1 步即可切换）：
+   - **选 `[1]` 免 NAS 单机一体机（小白推荐）**：自动从 GitHub Releases 拉取预编译签名的 `HomeMate-Core-v0.6.2-android-armeabi-v7a.apk`（Core 主仓）与 `HomeMate-Gateway-v2.6.2-universal.apk`（本仓），全部跑在 R1 本机，无需 NAS/Docker。
+   - **选 `[2]` 连接家中 NAS Docker Core（分离模式）**：仅在 R1 安装网关 APK 并直连局域网 NAS `:8932`，适合已有 NAS 集中管理多房间设备的家庭。
 
 ## 第二步：一键装机与配对（双击向导 / 1 秒 ADB + 纯 HTTP 安装）
 
-### 方式一：新手双击向导（推荐，零命令、自动下载最新 APK）
+### 方式一：小白双击向导（推荐，零命令、自动下载预编译签名 APK）
 
-- **macOS**：双击 `tools/install_r1_macos.command`
-- **Windows**：双击 `tools/install_r1_windows.bat`
-- **命令行交互向导**：直接无参运行 `python3 tools/provision_r1.py`（或显式加 `--wizard`）
+- **Windows**：在解压后的文件夹双击 **`install_r1_windows.bat`**（记得放行防火墙弹窗）
+- **macOS**：在解压后的文件夹右键 **`install_r1_macos.command`** → 点「打开」（首次如提示未知开发者，按住 Control 点击打开）
+- **命令行交互向导**：在解压目录直接运行 `python3 provision_r1.py --wizard`
 
-向导会自动完成局域网扫描发现 R1、询问「单机一体化（免 NAS）」还是「连接局域网已有 Core」、从 GitHub Releases 自动下载并校验 `SHA256SUMS.txt`（可选填 GitHub 镜像加速前缀 `--mirror-prefix`），然后一键安装并启动。
+> **自动扫描找不到 R1 IP 怎么办？** `--discover` 依赖本机 ARP 缓存，刚连网的新设备可能不在缓存中。直接打开家里路由器管理后台，找到名为 `phicomm` / `R1` / `android` 的局域网 IP 手动输入向导即可。
+
+向导会自动完成局域网发现 R1、询问「免 NAS 单机一体机」还是「连接已有 NAS Core」、从 GitHub Releases 自动下载预编译签名 APK 并校验 `SHA256SUMS.txt`（国内慢时可按提示输入 GitHub 镜像加速前缀 `--mirror-prefix`），然后 1 秒 ADB 点火 + 纯 HTTP 传包安装并拉起服务。
 
 ### 方式二：命令行一键装机
 
 ```bash
-# A. 单机一体化（无需 NAS/Docker，自动下载 Core + Gateway 最新 Release，--core-host 自动默认 127.0.0.1）
-python3 tools/provision_r1.py --discover --auto-download --room "书房"
+# A. 免 NAS 单机一体化（自动下载预编译签名 Core + Gateway 最新 Release，--core-host 自动默认 127.0.0.1）
+python3 provision_r1.py --ip <R1_LAN_IP> --auto-download --room "书房"
 
-# B. 单机一体化（使用本地已构建 APK，传入 --core-apk 时 --core-host 自动默认 127.0.0.1）
-python3 tools/provision_r1.py \
+# B. 单机一体化（使用本地已下载或自建的 APK，传入 --core-apk 时 --core-host 自动默认 127.0.0.1）
+python3 provision_r1.py \
   --ip <R1_LAN_IP> \
-  --core-apk ../home-mate/build/android-core/apk/HomeMate-Core-*-android-armeabi-v7a.apk \
-  --gateway-apk build/outputs/apk/HomeMate-Gateway-*-universal.apk \
+  --core-apk HomeMate-Core-v0.6.2-android-armeabi-v7a.apk \
+  --gateway-apk HomeMate-Gateway-v2.6.2-universal.apk \
   --room "书房"
 
-# C. 连接局域网已有 NAS / Docker Core
-python3 tools/provision_r1.py \
+# C. 连接局域网已有 NAS / Docker Core（分离模式，仅安装网关 APK）
+python3 provision_r1.py \
   --ip <R1_LAN_IP> \
   --core-host <CORE_LAN_IP> \
   --auto-download \
@@ -74,22 +95,26 @@ python3 tools/provision_r1.py --ip <R1_LAN_IP> --skip-install --core-host <CORE_
   --gateway-vad on --gateway-vad-mode reduced
 ```
 
-## 第三步：日常 R1 硬件控制
+## 第三步：装完后 3 步点亮验收 & 日常硬件控制
 
-除可在 App「设置 → 斐讯 R1 专属硬件控制」面板调节外，也支持物理顶键或 ADB 命令随时切换：
+1. 用手机或电脑浏览器打开 **`http://<R1_LAN_IP>:8930/`**（若连的是 NAS Core 则打开 `http://<NAS_IP>:8930/`），按首次向导设置家庭管理员密码。
+2. 进入左侧 **「服务 / Services」** 页面填入 LLM / ASR / TTS 密钥并依次点「保存 → 测试连接」确认全绿（字段照抄示例见 [主仓 3.9 节速查表](https://github.com/yes999zc/home-mate/blob/main/README.zh-CN.md#39-首次控制台配置llm--asr--tts--s2s-全双工与唤醒词速查)）。
+3. 切到 **「状态 / Status」** 页面确认 R1 网关显示绿色在线，对着 R1 喊一声默认唤醒词 **`你好小瑞，今天几号？`**，听到语音回复即验收成功！后续版本升级直接在 Web 控制台点 **Web-OTA** 即可，无需再连电脑。
+
+日常硬件灯效、蓝牙音箱与哈曼 EQ 可通过物理顶键（双击氛围灯 / 三击蓝牙・DLNA・AirPlay / 长按静音）或命令行随时切换（R1 无屏幕，无需触屏操作）：
 
 ```bash
 # 打开蓝牙 / DLNA / AirPlay 无线音箱待机
-python3 tools/provision_r1.py --ip <R1_LAN_IP> --r1-control --external-media on
+python3 provision_r1.py --ip <R1_LAN_IP> --r1-control --external-media on
 
 # 切换氛围灯 / 音乐律动灯效 / 哈曼 EQ 预设
-python3 tools/provision_r1.py --ip <R1_LAN_IP> --r1-control \
+python3 provision_r1.py --ip <R1_LAN_IP> --r1-control \
   --ambient-light on --audio-reactive on --eq-preset deep_bass
 ```
 
 ## 单机一体化模式（无需 NAS / Docker）
 
-如希望 R1 单机独立运行 `HM Core + Gateway`，直接运行双击向导并选择「单机一体化」，或执行 `python3 tools/provision_r1.py --discover --auto-download --room "书房"`。脚本会自动拉取并安装 Home Mate Core 主仓库发布的 **`HomeMate-Core-Android` 独立伴侣包** 与网关 APK，自动将 `--core-host` 设为 `127.0.0.1` 并拉起 Core。完成后在浏览器打开 `http://<R1_LAN_IP>:8930/` 配置 ASR / LLM / TTS 即可零外部服务器独立运行。
+如希望 R1 单机独立运行 `hm-core + Gateway`，解压 `HomeMate-R1-Installer-v2.6.2.zip` 后运行双击向导选 `[1] 免 NAS 单机一体机`，或执行 `python3 provision_r1.py --ip <R1_LAN_IP> --auto-download --room "书房"`。脚本会自动从 `yes999zc/home-mate` 拉取预编译签名的 **`HomeMate-Core-v0.6.2-android-armeabi-v7a.apk`** 与本仓网关 APK，默认将 `--core-host` 锁定为回环 `127.0.0.1` 并拉起 Core。完成后打开 `http://<R1_LAN_IP>:8930/` 按上方「第三步」完成配置即可零外部服务器独立运行。
 
 ## 硬件 AEC 实测（开发者工具）
 
@@ -121,9 +146,11 @@ python3 tools/aec_erle.py --dir ./aec-probe
 
 ## 还原原厂状态
 
-如需完全恢复原厂软件环境（可逆无损）：
+如需完全恢复原厂软件环境（可逆无损；单机版请同时卸载 `homes.mymate.core` 与 `homes.mymate.gateway`）：
 
 ```bash
-python3 tools/provision_r1.py --ip <R1_LAN_IP> --restore-stock
+python3 provision_r1.py --ip <R1_LAN_IP> --restore-stock
 adb -s <R1_LAN_IP>:5555 shell "CLASSPATH=/system/framework/pm.jar app_process /system/bin com.android.commands.pm.Pm uninstall homes.mymate.gateway"
+adb -s <R1_LAN_IP>:5555 shell "CLASSPATH=/system/framework/pm.jar app_process /system/bin com.android.commands.pm.Pm uninstall homes.mymate.core"
+adb disconnect <R1_LAN_IP>:5555
 ```

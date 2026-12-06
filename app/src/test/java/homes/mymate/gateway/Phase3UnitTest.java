@@ -60,7 +60,8 @@ public final class Phase3UnitTest {
         testWave4DeviceIsolationAndUtteranceRouting();
         testWave5PerDeviceModeAuth401PropagationAndKwsWorkspaceFence();
         testV239Dot2KwsSensitivityMigrationGuard();
-        System.out.println("PASS: All 18 Phase 3 unit tests passed.");
+        testBoundedTwoTierQueueNanoClockAndNegativeBase();
+        System.out.println("PASS: All 19 Phase 3 unit tests passed.");
     }
 
     private static void testSoftwareAecCancelsInterleavedWidebandEcho() {
@@ -1366,6 +1367,66 @@ public final class Phase3UnitTest {
         assertTrue(!DeviceRoutingPolicy.shouldAllowBargeInUplink("full", false)
                         && !DeviceRoutingPolicy.shouldAllowAcousticBargeIn("full", true, false),
                 "Without active playback, both barge-in flags must be false");
+    }
+
+    private static void testBoundedTwoTierQueueNanoClockAndNegativeBase() throws Exception {
+        // 1. Negative initial nanoTime() + spurious wakeup before timeout must continue waiting,
+        //    and then return null immediately once monotonic elapsed >= timeoutNs.
+        final java.util.concurrent.atomic.AtomicLong fakeNs =
+                new java.util.concurrent.atomic.AtomicLong(-5_000_000_000L);
+        final BoundedTwoTierQueue q = new BoundedTwoTierQueue(4, 4, new BoundedTwoTierQueue.NanoClock() {
+            @Override
+            public long nanoTime() {
+                return fakeNs.get();
+            }
+        });
+        final CountDownLatch started = new CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicReference<String> result =
+                new java.util.concurrent.atomic.AtomicReference<String>("UNSET");
+        Thread waiter = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    started.countDown();
+                    result.set(q.takeNext(200L));
+                } catch (InterruptedException ignored) {
+                }
+            }
+        }, "test-nano-clock-waiter");
+        waiter.start();
+        assertTrue(started.await(1000L, TimeUnit.MILLISECONDS), "waiter must start");
+        Thread.sleep(20L);
+
+        // Spurious wakeup at +50ms (< 200ms timeout) with negative base: MUST stay blocked!
+        fakeNs.addAndGet(50_000_000L);
+        synchronized (q) {
+            q.notifyAll();
+        }
+        Thread.sleep(25L);
+        assertTrue(waiter.isAlive(), "spurious wakeup before monotonic timeout must keep waiting");
+        assertTrue("UNSET".equals(result.get()), "result must remain UNSET before timeout");
+
+        // Advance monotonic clock past +200ms (still negative: -4_790_000_000L) and wake: MUST exit with null!
+        fakeNs.addAndGet(160_000_000L);
+        synchronized (q) {
+            q.notifyAll();
+        }
+        waiter.join(1000L);
+        assertTrue(!waiter.isAlive(), "waiter must exit promptly after monotonic timeout elapses");
+        assertTrue(result.get() == null, "timed-out takeNext must return null");
+
+        // 2. Enqueue before monotonic deadline with negative nanoTime() delivers frame immediately.
+        fakeNs.set(-1_000_000_000L);
+        assertTrue(q.enqueue("ctrl-neg", false), "enqueue must succeed");
+        assertTrue("ctrl-neg".equals(q.takeNext(100L)), "takeNext must return queued frame under negative nanoTime");
+
+        // 3. Real System.nanoTime() timeout accuracy check (no wall-clock dependence).
+        BoundedTwoTierQueue realQ = new BoundedTwoTierQueue(2, 2);
+        long t0 = System.nanoTime();
+        assertTrue(realQ.takeNext(35L) == null, "empty queue takeNext(35) must return null");
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        assertTrue(elapsedMs >= 25L && elapsedMs < 500L,
+                "takeNext(35) monotonic elapsed expected ~35ms, got " + elapsedMs + "ms");
     }
 
     private static void assertFieldExists(Class<?> cls, String name) throws Exception {

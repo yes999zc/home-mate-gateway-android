@@ -1,13 +1,8 @@
-# Lightweight CI gate (v2.6.0 / A2 release preparation).
+# CI gate (v2.6.2 / Batch 2A).
 #
-# Runs the JVM + API-22 audit gates that ./tools/test_jvm.sh already enforces locally on
-# Mac Studio, so pushes and pull requests get the same verification without local tooling.
-# test_jvm.sh needs ONLY a JDK (javac --release 11 + javap) and CPython 3 stdlib; it never
-# touches the Android SDK (its signing-guard step exits before any SDK lookup).
-#
-# TODO(A3): add an apk-build job running ./tools/build_apk.sh (dev-signed) once an Android
-# SDK provisioning/caching strategy for the runner is agreed (sdkmanager + build-tools
-# 35.0.0 + platforms;android-35). Keep the JVM gate standalone until then.
+# Runs the 19 pure-JVM + API-22 audit gates in ./tools/test_jvm.sh AND compiles all
+# 76 main Java sources + generated R.java against Android SDK (android-35 / build-tools 35.0.0)
+# to run the expanded API-22 bytecode compatibility audit across all shipped classes.
 name: CI
 
 on:
@@ -17,7 +12,7 @@ on:
 
 jobs:
   jvm-gate:
-    name: JVM tests + API 22 bytecode audit
+    name: JVM tests + full 76-class API 22 bytecode audit
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -29,8 +24,20 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: JVM unit & protocol regression tests (18 gates incl. API 22 audit + signing guard)
+      - name: JVM unit & protocol regression tests (19 gates incl. API 22 audit + signing guard)
         run: ./tools/test_jvm.sh
 
-      - name: API 22 bytecode compatibility audit (explicit standalone re-run, production classes)
+      - name: API 22 bytecode compatibility audit (explicit standalone re-run, pure-Java prod classes)
         run: python3 tools/check_api22_compat.py build/prod-classes
+
+      - name: Ensure Android SDK (platforms;android-35 + build-tools;35.0.0)
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -f "$SDK_DIR/platforms/android-35/android.jar" ] || [ ! -x "$SDK_DIR/build-tools/35.0.0/aapt2" ]; then
+            SDKMGR="$(command -v sdkmanager || echo "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager")"
+            yes | "$SDKMGR" --licenses >/dev/null || true
+            "$SDKMGR" "platforms;android-35" "build-tools;35.0.0"
+          fi
+
+      - name: Full 76-class Android compile + expanded API 22 bytecode audit
+        run: ./tools/check_all_classes_api22.sh

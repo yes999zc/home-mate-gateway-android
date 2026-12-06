@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.device.r1;
 
 import java.util.HashSet;
@@ -275,6 +277,7 @@ public final class R1LightingMath {
         private int currentLightId = LIGHT_ID_BREATHE_BLUE;
         private double envelope = 0.25;
         private long lastStepMs = 0L;
+        private boolean hasQuietSince = false;
         private long quietSinceMs = 0L;
         private boolean initialized = false;
 
@@ -283,6 +286,7 @@ public final class R1LightingMath {
             currentLightId = LIGHT_ID_BREATHE_BLUE;
             envelope = 0.25;
             lastStepMs = 0L;
+            hasQuietSince = false;
             quietSinceMs = 0L;
             initialized = false;
         }
@@ -324,13 +328,15 @@ public final class R1LightingMath {
             envelope = envelope + alpha * (targetEnv - envelope);
 
             if (blendedDbfs < -48.0) {
-                if (quietSinceMs == 0L) {
+                if (!hasQuietSince) {
+                    hasQuietSince = true;
                     quietSinceMs = nowMs;
                 } else if (nowMs - quietSinceMs >= QUIET_BREATHE_MS) {
                     currentLightId = LIGHT_ID_BREATHE_BLUE;
                     return currentLightId;
                 }
             } else {
+                hasQuietSince = false;
                 quietSinceMs = 0L;
             }
 
@@ -615,11 +621,33 @@ public final class R1LightingMath {
             boolean pausedForVoiceTurn,
             long nowMs,
             long lastArmAttemptMs) {
+        return shouldRearmExternalReceiver(
+                standbyEnabled,
+                receiverActive,
+                bluetoothConnected,
+                externalClientBusy,
+                externalPlayerPlaying,
+                pausedForVoiceTurn,
+                lastArmAttemptMs > 0L,
+                nowMs,
+                lastArmAttemptMs);
+    }
+
+    public static boolean shouldRearmExternalReceiver(
+            boolean standbyEnabled,
+            boolean receiverActive,
+            boolean bluetoothConnected,
+            boolean externalClientBusy,
+            boolean externalPlayerPlaying,
+            boolean pausedForVoiceTurn,
+            boolean hasArmAttempt,
+            long nowMs,
+            long lastArmAttemptMs) {
         if (!standbyEnabled || receiverActive || bluetoothConnected || externalClientBusy
                 || externalPlayerPlaying || pausedForVoiceTurn) {
             return false;
         }
-        if (lastArmAttemptMs > 0L && nowMs >= lastArmAttemptMs
+        if (hasArmAttempt && (nowMs - lastArmAttemptMs) >= 0L
                 && (nowMs - lastArmAttemptMs) < EXTERNAL_REARM_COOLDOWN_MS) {
             return false;
         }
@@ -685,7 +713,18 @@ public final class R1LightingMath {
         public boolean externalClientBusy = false;
         public boolean externalPlayerPlaying = false;
         public boolean pausedForVoiceTurn = false;
+        public boolean hasArmAttempt = false;
         public long lastArmAttemptMs = 0L;
+
+        public synchronized void markArmAttempt(long nowMs) {
+            hasArmAttempt = true;
+            lastArmAttemptMs = nowMs;
+        }
+
+        public synchronized void clearArmAttempt() {
+            hasArmAttempt = false;
+            lastArmAttemptMs = 0L;
+        }
 
         public synchronized void onBluetoothConnected(String deviceName) {
             bluetoothConnected = true;
@@ -787,6 +826,7 @@ public final class R1LightingMath {
                     externalClientBusy,
                     externalPlayerPlaying,
                     pausedForVoiceTurn,
+                    hasArmAttempt || lastArmAttemptMs > 0L,
                     nowMs,
                     lastArmAttemptMs);
         }

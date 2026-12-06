@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.pet;
 
 import android.graphics.Bitmap;

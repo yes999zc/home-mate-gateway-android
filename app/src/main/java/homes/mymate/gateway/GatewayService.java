@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway;
 
 import android.app.Notification;
@@ -138,8 +140,10 @@ public final class GatewayService extends Service {
         private final BufferedWriter writer;
         private final BoundedTwoTierQueue queue = new BoundedTwoTierQueue(256, AUDIO_TX_QUEUE_CAP);
         private final ThreadLocal<Boolean> orderedControlBurst = new ThreadLocal<Boolean>();
+        private final Object writeWatchdogLock = new Object();
         private volatile boolean alive = true;
-        private volatile long writeStartedMs = 0L;
+        private boolean hasWriteStarted = false;
+        private long writeStartedNs = 0L;
         private final Thread txThread;
 
         void beginOrderedBurst() {
@@ -178,8 +182,14 @@ public final class GatewayService extends Service {
         }
 
         void checkWriteStall() {
-            long started = writeStartedMs;
-            if (alive && started > 0L && (System.currentTimeMillis() - started) > TX_STALL_WATCHDOG_MS) {
+            boolean stalled = false;
+            synchronized (writeWatchdogLock) {
+                if (alive && hasWriteStarted
+                        && (System.nanoTime() - writeStartedNs) > TX_STALL_WATCHDOG_MS * 1_000_000L) {
+                    stalled = true;
+                }
+            }
+            if (stalled) {
                 appendLog("NET", "TX write stalled >" + TX_STALL_WATCHDOG_MS + "ms; resetting socket");
                 stop();
                 try {
@@ -202,11 +212,19 @@ public final class GatewayService extends Service {
                     if (line == null) {
                         continue;
                     }
-                    writeStartedMs = System.currentTimeMillis();
-                    writer.write(line);
-                    writer.write('\n');
-                    writer.flush();
-                    writeStartedMs = 0L;
+                    synchronized (writeWatchdogLock) {
+                        writeStartedNs = System.nanoTime();
+                        hasWriteStarted = true;
+                    }
+                    try {
+                        writer.write(line);
+                        writer.write('\n');
+                        writer.flush();
+                    } finally {
+                        synchronized (writeWatchdogLock) {
+                            hasWriteStarted = false;
+                        }
+                    }
                 }
             } catch (InterruptedException ignored) {
             } catch (IOException e) {
@@ -218,7 +236,9 @@ public final class GatewayService extends Service {
                     }
                 }
             } finally {
-                writeStartedMs = 0L;
+                synchronized (writeWatchdogLock) {
+                    hasWriteStarted = false;
+                }
                 alive = false;
                 queue.close();
             }
@@ -293,7 +313,7 @@ public final class GatewayService extends Service {
                 final boolean selfHeard,
                 final String wireClass,
                 final boolean withPrerollFlush) {
-            final long now = System.currentTimeMillis();
+            final long now = monotonicMs();
             sendAsync(new Runnable() {
                 @Override
                 public void run() {
@@ -328,9 +348,9 @@ public final class GatewayService extends Service {
                 final double rmsDbfs,
                 final boolean selfHeard,
                 final String wireClass) {
-            final long t0 = System.currentTimeMillis();
+            final long t0Ns = System.nanoTime();
             final List<String> flushed = audioEngine.stopAndFlush();
-            final long latencyMs = Math.max(1L, System.currentTimeMillis() - t0);
+            final long latencyMs = Math.max(1L, (System.nanoTime() - t0Ns) / 1_000_000L);
             acousticGuard.onPlaybackStopped();
             if (hardwareAdapter != null) {
                 hardwareAdapter.onPlaybackStopped();
@@ -439,8 +459,14 @@ public final class GatewayService extends Service {
     private volatile boolean micFgsGranted = false;
     private volatile boolean captureStartedWhileBootRestricted = false;
     private volatile boolean desiredMuted = false;
-    private volatile long lastAecDiagLogWallMs = 0L;
-    private volatile long lastAecEchoHealthWallMs = 0L;
+    private volatile boolean hasAecDiagLog = false;
+    private volatile long lastAecDiagLogMonoMs = 0L;
+    private volatile boolean hasAecEchoHealth = false;
+    private volatile long lastAecEchoHealthMonoMs = 0L;
+
+    private static long monotonicMs() {
+        return System.nanoTime() / 1_000_000L;
+    }
     private final AtomicBoolean intentionalReconnect = new AtomicBoolean(false);
     // Dedicated lock guarding all transcriptEpoch, lastRawServerTranscript, localManageTranscripts,
     // localVoiceTurns, manageOnlySessionIds, and coreSnapshot transcript commits atomically (P1-1).
@@ -461,9 +487,12 @@ public final class GatewayService extends Service {
     private final Object floatingPetTelemetryLock = new Object();
     private boolean floatingPetBubbleSeeded = false;
     private volatile String lastFloatingPetBubbleKey = "";
-    private volatile long lastFloatingPetVoiceActiveMs = 0L;
+    private volatile long lastFloatingPetVoiceActiveWallMs = 0L;
+    private volatile boolean hasFloatingPetVoiceActiveMono = false;
+    private volatile long lastFloatingPetVoiceActiveMonoNs = 0L;
     private String lastFloatingPetAssistantState = "idle";
-    private long lastFloatingPetBgRefreshMs = 0L;
+    private boolean hasFloatingPetBgRefreshMono = false;
+    private long lastFloatingPetBgRefreshMonoNs = 0L;
 
     // Live telemetry
     private volatile String connectionStatus = "Connecting...";
@@ -475,7 +504,8 @@ public final class GatewayService extends Service {
     private volatile double lastNoiseFloorDbfs = -58.0;
     private volatile double lastSnrDb = 0.0;
     private volatile long blocksSent = 0;
-    private volatile long lastAudioUiNotifyMs = 0L;
+    private volatile boolean hasAudioUiNotify = false;
+    private volatile long lastAudioUiNotifyMonoMs = 0L;
     public static final class PendingConfirmation {
         public final String host;
         public final int webPort;
@@ -566,7 +596,8 @@ public final class GatewayService extends Service {
     private volatile String lastTransientError = null;
     private final String processBootId = "android-boot-" + System.currentTimeMillis();
     private volatile List<CoreDiscovery.DiscoveredCore> lastDiscoveredCores = java.util.Collections.emptyList();
-    private volatile long lastAutoScanMs = 0L;
+    private volatile boolean hasAutoScan = false;
+    private volatile long lastAutoScanMonoNs = 0L;
     private final AtomicBoolean lanScanInFlight = new AtomicBoolean(false);
     private final Deque<String> protocolLogs = new ArrayDeque<String>(MAX_LOG_LINES);
 
@@ -689,7 +720,7 @@ public final class GatewayService extends Service {
 
             @Override
             public void onKeywordDetected(final LocalKwsEngine.KwsEvent hit, final boolean isRetreatWord) {
-                final long now = System.currentTimeMillis();
+                final long now = monotonicMs();
                 final homes.mymate.gateway.protocol.SoftwareAecFilter.AecTelemetry aecSnap =
                         audioEngine.getActiveAecTelemetry();
                 final boolean anyPlayAtHit = audioEngine.hasActiveAnyPlayback();
@@ -773,15 +804,16 @@ public final class GatewayService extends Service {
 
                 // Mute privacy gate: never process KWS, barge-in, or uplink audio while muted
                 if (isMuted()) {
-                    long nowMuted = System.currentTimeMillis();
-                    if (nowMuted - lastAudioUiNotifyMs >= 300L) {
-                        lastAudioUiNotifyMs = nowMuted;
+                    long nowMuted = monotonicMs();
+                    if (!hasAudioUiNotify || (nowMuted - lastAudioUiNotifyMonoMs) >= 300L) {
+                        lastAudioUiNotifyMonoMs = nowMuted;
+                        hasAudioUiNotify = true;
                         notifyUi();
                     }
                     return;
                 }
 
-                long nowMs = System.currentTimeMillis();
+                long nowMs = monotonicMs();
                 if (kwsEngine != null) {
                     byte[] kwsInput = (kwsPcm16leBytes != null) ? kwsPcm16leBytes : pcm16leBytes;
                     kwsEngine.feedPcmBlock(kwsInput, nowMs, snrDb < 5.0);
@@ -800,16 +832,18 @@ public final class GatewayService extends Service {
                     }
                 }
                 boolean anyPlayback = audioEngine.hasActiveVoicePlayback() || audioEngine.hasActiveMediaPlayback();
-                if (anyPlayback && (nowMs - lastAecDiagLogWallMs) >= 2000L) {
-                    lastAecDiagLogWallMs = nowMs;
+                if (anyPlayback && (!hasAecDiagLog || (nowMs - lastAecDiagLogMonoMs) >= 2000L)) {
+                    lastAecDiagLogMonoMs = nowMs;
+                    hasAecDiagLog = true;
                     homes.mymate.gateway.protocol.SoftwareAecFilter.AecTelemetry snap =
                             audioEngine.getActiveAecTelemetry();
                     String diagLine = snap.formatCompact();
                     appendLog("AEC", diagLine);
                     android.util.Log.i("HomeMateGateway", "AEC " + diagLine);
                     if (session != null && connected && session.isHelloAckReceived()
-                            && (nowMs - lastAecEchoHealthWallMs) >= 5000L) {
-                        lastAecEchoHealthWallMs = nowMs;
+                            && (!hasAecEchoHealth || (nowMs - lastAecEchoHealthMonoMs) >= 5000L)) {
+                        lastAecEchoHealthMonoMs = nowMs;
+                        hasAecEchoHealth = true;
                         try {
                             String eh = session.currentEchoHealth();
                             String er = session.currentEchoHealthReason() + ";" + snap.formatEchoHealthSuffix();
@@ -882,8 +916,9 @@ public final class GatewayService extends Service {
                     } catch (IOException ignored) {
                     }
                 }
-                if (nowMs - lastAudioUiNotifyMs >= 250L) {
-                    lastAudioUiNotifyMs = nowMs;
+                if (!hasAudioUiNotify || (nowMs - lastAudioUiNotifyMonoMs) >= 250L) {
+                    lastAudioUiNotifyMonoMs = nowMs;
+                    hasAudioUiNotify = true;
                     notifyUi();
                 }
             }
@@ -1387,9 +1422,12 @@ public final class GatewayService extends Service {
         synchronized (floatingPetTelemetryLock) {
             floatingPetBubbleSeeded = false;
             lastFloatingPetBubbleKey = "";
-            lastFloatingPetVoiceActiveMs = 0L;
+            lastFloatingPetVoiceActiveWallMs = 0L;
+            hasFloatingPetVoiceActiveMono = false;
+            lastFloatingPetVoiceActiveMonoNs = 0L;
             lastFloatingPetAssistantState = "idle";
-            lastFloatingPetBgRefreshMs = 0L;
+            hasFloatingPetBgRefreshMono = false;
+            lastFloatingPetBgRefreshMonoNs = 0L;
         }
     }
 
@@ -1424,7 +1462,8 @@ public final class GatewayService extends Service {
         CoreApiClient.CoreSnapshot snap = transcriptState.getSnapshot();
         boolean musicActive = isLocalMediaPlaying() || (snap != null && snap.musicActive);
         String st = assistantState != null ? assistantState : "idle";
-        long now = System.currentTimeMillis();
+        long wallNow = System.currentTimeMillis();
+        long monoNowNs = System.nanoTime();
         boolean voiceActive = isVoiceActiveAssistantState(st);
         boolean shouldWakePoll = false;
         boolean shouldRefreshSnapshot = false;
@@ -1436,7 +1475,9 @@ public final class GatewayService extends Service {
             lastFloatingPetAssistantState = st;
 
             if (voiceActive || wasVoiceActive) {
-                lastFloatingPetVoiceActiveMs = now;
+                lastFloatingPetVoiceActiveWallMs = wallNow;
+                lastFloatingPetVoiceActiveMonoNs = monoNowNs;
+                hasFloatingPetVoiceActiveMono = true;
             }
 
             if (!uiForeground && pet.isAttached() && config.isFloatingPetBubbleEnabled()) {
@@ -1448,9 +1489,11 @@ public final class GatewayService extends Service {
                 if (stateChanged) {
                     boolean isSpeakingOrEnd = "speaking".equalsIgnoreCase(st) || turnEnded;
                     boolean isThinking = "thinking".equalsIgnoreCase(st);
-                    long minIntervalMs = isSpeakingOrEnd ? 150L : 500L;
-                    if ((isSpeakingOrEnd || isThinking) && (now - lastFloatingPetBgRefreshMs >= minIntervalMs)) {
-                        lastFloatingPetBgRefreshMs = now;
+                    long minIntervalNs = (isSpeakingOrEnd ? 150L : 500L) * 1_000_000L;
+                    if ((isSpeakingOrEnd || isThinking)
+                            && (!hasFloatingPetBgRefreshMono || (monoNowNs - lastFloatingPetBgRefreshMonoNs) >= minIntervalNs)) {
+                        lastFloatingPetBgRefreshMonoNs = monoNowNs;
+                        hasFloatingPetBgRefreshMono = true;
                         shouldRefreshSnapshot = true;
                     }
                 }
@@ -1468,7 +1511,7 @@ public final class GatewayService extends Service {
                         if (!key.equals(lastFloatingPetBubbleKey)) {
                             boolean show = PetStateArbitrator.shouldShowTranscriptBubble(
                                     floatingPetBubbleSeeded, lastFloatingPetBubbleKey, key, last.role,
-                                    last.tsMs, lastFloatingPetVoiceActiveMs, now);
+                                    last.tsMs, lastFloatingPetVoiceActiveWallMs, wallNow);
                             floatingPetBubbleSeeded = true;
                             lastFloatingPetBubbleKey = key;
                             if (show) {
@@ -1508,7 +1551,8 @@ public final class GatewayService extends Service {
         if (pet == null || !pet.isAttached() || !config.isFloatingPetBubbleEnabled()) {
             return false;
         }
-        return (System.currentTimeMillis() - lastFloatingPetVoiceActiveMs) < 18_000L;
+        return hasFloatingPetVoiceActiveMono
+                && (System.nanoTime() - lastFloatingPetVoiceActiveMonoNs) < 18_000_000_000L;
     }
 
     public boolean isConnected() { return connected; }
@@ -2044,7 +2088,8 @@ public final class GatewayService extends Service {
 
     private final Object reflexSyncLock = new Object();
     private volatile String lastFailedReflexSyncHash = "";
-    private volatile long lastFailedReflexRetryAfterMs = 0L;
+    private volatile boolean hasReflexRetryAfter = false;
+    private volatile long lastFailedReflexRetryAfterNs = 0L;
     private volatile int reflexSyncFailureStreak = 0;
 
     private static boolean isTransientReflexSyncFailure(String detail) {
@@ -2056,7 +2101,8 @@ public final class GatewayService extends Service {
 
     private void resetReflexSyncFailureState() {
         lastFailedReflexSyncHash = "";
-        lastFailedReflexRetryAfterMs = 0L;
+        hasReflexRetryAfter = false;
+        lastFailedReflexRetryAfterNs = 0L;
         reflexSyncFailureStreak = 0;
     }
 
@@ -2096,8 +2142,7 @@ public final class GatewayService extends Service {
                 return;
             }
             if (table.hash.equals(lastFailedReflexSyncHash)) {
-                long retryAfter = lastFailedReflexRetryAfterMs;
-                if (retryAfter <= 0L || System.currentTimeMillis() < retryAfter) {
+                if (!hasReflexRetryAfter || (System.nanoTime() - lastFailedReflexRetryAfterNs) < 0L) {
                     return;
                 }
             }
@@ -2119,10 +2164,12 @@ public final class GatewayService extends Service {
                     int streak = Math.min(4, reflexSyncFailureStreak);
                     reflexSyncFailureStreak = streak + 1;
                     long backoffMs = 15_000L << streak; // 15s, 30s, 60s, 120s, 240s
-                    lastFailedReflexRetryAfterMs = System.currentTimeMillis() + backoffMs;
+                    lastFailedReflexRetryAfterNs = System.nanoTime() + backoffMs * 1_000_000L;
+                    hasReflexRetryAfter = true;
                     appendLog("KWS", "Transient Core reflex sync error (" + vr.detail + "); retrying in " + (backoffMs / 1000L) + "s");
                 } else {
-                    lastFailedReflexRetryAfterMs = 0L; // syntax/token error: wait until Core table hash changes
+                    hasReflexRetryAfter = false;
+                    lastFailedReflexRetryAfterNs = 0L; // syntax/token error: wait until Core table hash changes
                     appendLog("KWS", "Skipped Core reflex sync (" + vr.detail + ")");
                 }
             }
@@ -2392,14 +2439,15 @@ public final class GatewayService extends Service {
     }
 
     public void triggerAutoLanDiscoveryIfNeeded(final boolean force) {
-        long now = System.currentTimeMillis();
-        if (!force && (now - lastAutoScanMs) < 60_000L) {
+        long nowNs = System.nanoTime();
+        if (!force && hasAutoScan && (nowNs - lastAutoScanMonoNs) < 60_000_000_000L) {
             return;
         }
         if (!lanScanInFlight.compareAndSet(false, true)) {
             return;
         }
-        lastAutoScanMs = now;
+        lastAutoScanMonoNs = nowNs;
+        hasAutoScan = true;
         sendAsync(new Runnable() {
             @Override
             public void run() {
@@ -2618,7 +2666,7 @@ public final class GatewayService extends Service {
         if (s == null || !connected) {
             return;
         }
-        final long now = System.currentTimeMillis();
+        final long now = monotonicMs();
         assistantState = "listening";
         if (hardwareAdapter != null) {
             hardwareAdapter.onVoiceTurnStarted();
@@ -2860,9 +2908,9 @@ public final class GatewayService extends Service {
         final String keyword = (requestedKeyword != null && !requestedKeyword.trim().isEmpty())
                 ? requestedKeyword.trim()
                 : resolvePreferredRetreatKeyword();
-        final long t0 = System.currentTimeMillis();
+        final long t0Ns = System.nanoTime();
         final List<String> flushed = audioEngine.stopAndFlush();
-        final long latencyMs = Math.max(1L, System.currentTimeMillis() - t0);
+        final long latencyMs = Math.max(1L, (System.nanoTime() - t0Ns) / 1_000_000L);
         acousticGuard.onPlaybackStopped();
         if (hardwareAdapter != null) {
             hardwareAdapter.onPlaybackStopped();

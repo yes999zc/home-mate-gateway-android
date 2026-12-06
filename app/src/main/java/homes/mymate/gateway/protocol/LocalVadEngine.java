@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.protocol;
 
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig;
@@ -224,10 +226,12 @@ public final class LocalVadEngine {
     private volatile ScorerFactory scorerFactory;
     private volatile File modelFile;
     private volatile Mode mode = DEFAULT_MODE;
+    private volatile boolean hasPausedUntil = false;
     private volatile long pausedUntilMs = 0L;
 
     // Model/buffer state — guarded by scorerLock (was capture-thread-only before P1-3).
     private float[] sampleBuf = new float[1280];
+    private boolean hasLastBlock = false;
     private long lastBlockMs = 0L;
     private long samplesSinceFlush = 0L;
     private int slowStreak = 0;
@@ -243,6 +247,7 @@ public final class LocalVadEngine {
                 mode = next;
                 // A fresh cadence must not inherit the previous phase.
                 blocksSeenForRate = 0L;
+                hasLastBlock = false;
                 lastBlockMs = 0L;
             }
         }
@@ -275,6 +280,7 @@ public final class LocalVadEngine {
             scorer = next;
             this.scorerFactory = (next == null) ? null : factory;
             this.modelFile = (next == null) ? null : modelFile;
+            hasLastBlock = false;
             lastBlockMs = 0L;
             samplesSinceFlush = 0L;
         }
@@ -309,6 +315,7 @@ public final class LocalVadEngine {
             if (mode == Mode.TRIGGERED && !inferenceWanted) {
                 stats.skippedMode++;
                 // The model must not see a gap as silence: reset before it is used again.
+                hasLastBlock = false;
                 lastBlockMs = 0L;
                 return null;
             }
@@ -316,12 +323,14 @@ public final class LocalVadEngine {
                 blocksSeenForRate++;
                 if (blocksSeenForRate % REDUCED_RATE_DIVISOR != 0L) {
                     stats.skippedMode++;
+                    hasLastBlock = false;
                     lastBlockMs = 0L;
                     return null;
                 }
             }
-            if (nowWallMs < pausedUntilMs) {
+            if (hasPausedUntil && (nowWallMs - pausedUntilMs) < 0L) {
                 stats.skippedPaused++;
+                hasLastBlock = false;
                 lastBlockMs = 0L;
                 return null;
             }
@@ -357,7 +366,7 @@ public final class LocalVadEngine {
                 return null;
             }
             stats.blocks++;
-            if (blockWallMs < pausedUntilMs) {
+            if (hasPausedUntil && (blockWallMs - pausedUntilMs) < 0L) {
                 stats.skippedPaused++;
                 return null;
             }
@@ -367,11 +376,12 @@ public final class LocalVadEngine {
 
     /** Shared inference tail of {@link #processBlock} and {@link #scorePrerollBlock}; caller holds {@code scorerLock}. */
     private Boolean runInference(Scorer s, byte[] pcm16le, long nowWallMs) {
-        if (lastBlockMs > 0L && nowWallMs - lastBlockMs > GAP_RESET_MS) {
+        if (hasLastBlock && (nowWallMs - lastBlockMs) > GAP_RESET_MS) {
             s.reset();
             stats.resets++;
             samplesSinceFlush = 0L;
         }
+        hasLastBlock = true;
         lastBlockMs = nowWallMs;
 
         int count = pcm16le.length / 2;
@@ -446,6 +456,8 @@ public final class LocalVadEngine {
         if (trips >= WATCHDOG_TRIPS_TO_PAUSE) {
             trips = 0;
             pausedUntilMs = nowWallMs + WATCHDOG_PAUSE_MS;
+            hasPausedUntil = true;
+            hasLastBlock = false;
             lastBlockMs = 0L;
         }
         return true;

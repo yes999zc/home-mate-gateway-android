@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.protocol;
 
 import java.util.Locale;
@@ -133,6 +135,7 @@ public final class SoftwareAecFilter {
     private final float[][] chanRings = new float[NUM_CHANNELS][REF_RING_SIZE];
     private final long[] chanWriteCursor = new long[NUM_CHANNELS];
     private final long[] chanLastWallMs = new long[NUM_CHANNELS];
+    private final boolean[] chanHasLastMs = new boolean[NUM_CHANNELS];
     private final boolean[] chanActive = new boolean[NUM_CHANNELS];
     private final int[] chanQueueHintMs = new int[]{-1, -1};
     // Per-channel exact-rational zero-drift resampler state (guarded by ringLock):
@@ -145,9 +148,11 @@ public final class SoftwareAecFilter {
     private final int[] chanResampleRate = new int[NUM_CHANNELS];
     private long globalHeadSample = 0L;
     private long timelineEndWallMs = 0L;
+    private boolean hasTimelineEnd = false;
     private long tailPadWallMs = 0L;
     private int refWriteIdx = 0;
     private long totalRefSamplesWritten = 0L;
+    private volatile boolean hasRefSample = false;
     private volatile long lastRefWallMs = 0L;
     private volatile boolean pendingIdleReset = false;
     private volatile boolean pendingDelayRescan = false;
@@ -249,7 +254,7 @@ public final class SoftwareAecFilter {
     }
 
     public boolean isInReverbTailForTest() {
-        return pendingIdleReset && lastRefWallMs > 0L;
+        return pendingIdleReset && hasRefSample;
     }
 
     private void resetChannelResamplerLocked(int chIdx) {
@@ -271,6 +276,8 @@ public final class SoftwareAecFilter {
         chanWriteCursor[1] = 0L;
         chanLastWallMs[0] = 0L;
         chanLastWallMs[1] = 0L;
+        chanHasLastMs[0] = false;
+        chanHasLastMs[1] = false;
         chanActive[0] = false;
         chanActive[1] = false;
         chanQueueHintMs[0] = -1;
@@ -279,9 +286,11 @@ public final class SoftwareAecFilter {
         resetChannelResamplerLocked(1);
         globalHeadSample = 0L;
         timelineEndWallMs = 0L;
+        hasTimelineEnd = false;
         tailPadWallMs = 0L;
         refWriteIdx = 0;
         totalRefSamplesWritten = 0L;
+        hasRefSample = false;
         lastRefWallMs = 0L;
         pendingIdleReset = false;
         pendingDelayRescan = false;
@@ -332,7 +341,7 @@ public final class SoftwareAecFilter {
             chanQueueHintMs[CHANNEL_MEDIA] = -1;
             resetChannelResamplerLocked(CHANNEL_VOICE);
             resetChannelResamplerLocked(CHANNEL_MEDIA);
-            if (lastRefWallMs > 0L) {
+            if (hasRefSample) {
                 pendingIdleReset = true;
             }
         }
@@ -429,17 +438,17 @@ public final class SoftwareAecFilter {
         final double ratio = (double) sampleRate / (double) TARGET_SAMPLE_RATE;
 
         synchronized (ringLock) {
-            if (pendingIdleReset && lastRefWallMs > 0L && (nowMs - lastRefWallMs) > REVERB_TAIL_HOLD_MS) {
+            if (pendingIdleReset && hasRefSample && (nowMs - lastRefWallMs) > REVERB_TAIL_HOLD_MS) {
                 clearRingsLocked();
                 pendingWeightReset = true;
             }
             pendingIdleReset = false;
 
             boolean continuing = chanActive[chIdx]
-                    && chanLastWallMs[chIdx] > 0L
+                    && chanHasLastMs[chIdx]
                     && (nowMs - chanLastWallMs[chIdx]) <= CHANNEL_IDLE_REANCHOR_MS;
             boolean otherLive = chanActive[otherIdx]
-                    && timelineEndWallMs > 0L
+                    && hasTimelineEnd
                     && (nowMs - chanLastWallMs[otherIdx]) <= CHANNEL_IDLE_REANCHOR_MS;
 
             if (!continuing || chanResampleRate[chIdx] != sampleRate) {
@@ -487,11 +496,13 @@ public final class SoftwareAecFilter {
 
             if (outSamples <= 0) {
                 chanLastWallMs[chIdx] = nowMs;
+                chanHasLastMs[chIdx] = true;
                 chanActive[chIdx] = true;
                 if (queuedTrackMs >= 0) {
                     chanQueueHintMs[chIdx] = queuedTrackMs;
                 }
                 lastRefWallMs = nowMs;
+                hasRefSample = true;
                 return;
             }
 
@@ -604,6 +615,7 @@ public final class SoftwareAecFilter {
 
             chanWriteCursor[chIdx] = endSample;
             chanLastWallMs[chIdx] = nowMs;
+            chanHasLastMs[chIdx] = true;
             chanActive[chIdx] = true;
             if (queuedTrackMs >= 0) {
                 chanQueueHintMs[chIdx] = queuedTrackMs;
@@ -613,9 +625,11 @@ public final class SoftwareAecFilter {
                 refWriteIdx = (int) (globalHeadSample & REF_RING_MASK);
                 totalRefSamplesWritten = globalHeadSample;
                 timelineEndWallMs = nowMs;
+                hasTimelineEnd = true;
                 tailPadWallMs = nowMs;
             }
             lastRefWallMs = nowMs;
+            hasRefSample = true;
         }
     }
 
@@ -674,10 +688,10 @@ public final class SoftwareAecFilter {
             lastEnvCorr = 0.0;
             lockMode = "unlocked";
         }
-        if (!enabled || lastRefWallMs == 0L || (nowMs - lastRefWallMs) > ACTIVE_REF_STALE_CUTOFF_MS) {
-            if (pendingIdleReset && lastRefWallMs > 0L) {
+        if (!enabled || !hasRefSample || (nowMs - lastRefWallMs) > ACTIVE_REF_STALE_CUTOFF_MS) {
+            if (pendingIdleReset && hasRefSample) {
                 synchronized (ringLock) {
-                    if (pendingIdleReset && lastRefWallMs > 0L && (nowMs - lastRefWallMs) > REVERB_TAIL_HOLD_MS) {
+                    if (pendingIdleReset && hasRefSample && (nowMs - lastRefWallMs) > REVERB_TAIL_HOLD_MS) {
                         clearRingsLocked();
                     }
                 }
@@ -714,7 +728,7 @@ public final class SoftwareAecFilter {
         int mediaHwHintMs;
         boolean forceRescan;
         synchronized (ringLock) {
-            if (pendingIdleReset && lastRefWallMs > 0L) {
+            if (pendingIdleReset && hasRefSample) {
                 if ((nowMs - lastRefWallMs) > REVERB_TAIL_HOLD_MS) {
                     clearRingsLocked();
                     pendingWeightReset = true;

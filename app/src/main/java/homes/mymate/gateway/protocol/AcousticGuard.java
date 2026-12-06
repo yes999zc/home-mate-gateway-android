@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.protocol;
 
 import java.util.Arrays;
@@ -50,14 +52,18 @@ public final class AcousticGuard {
 
     private volatile boolean playbackActive = false;
     private volatile double lastRefDbfs = -96.0;
+    private volatile boolean hasRefUpdated = false;
     private volatile long lastRefUpdatedMs = 0L;
     private int consecutiveBargeInFrames = 0;
+    private boolean hasBargeInTriggered = false;
     private long lastBargeInTriggeredMs = 0L;
     // Full-duplex S2S uplink echo gate state (mirrors Dot2 DuplexEchoGate).
     private boolean duplexRefActive = false;
     private long duplexRefStartedMs = 0L;
+    private boolean hasDuplexTail = false;
     private long duplexTailUntilMs = 0L;
     private int duplexDtRun = 0;
+    private boolean hasDuplexDtHangover = false;
     private long duplexDtHangoverUntilMs = 0L;
 
     public static final long DUPLEX_ONSET_GUARD_MS = 240L;
@@ -71,12 +77,17 @@ public final class AcousticGuard {
         ringFilledBytes = 0;
         playbackActive = false;
         lastRefDbfs = -96.0;
+        hasRefUpdated = false;
         lastRefUpdatedMs = 0L;
         consecutiveBargeInFrames = 0;
+        hasBargeInTriggered = false;
+        lastBargeInTriggeredMs = 0L;
         duplexRefActive = false;
         duplexRefStartedMs = 0L;
+        hasDuplexTail = false;
         duplexTailUntilMs = 0L;
         duplexDtRun = 0;
+        hasDuplexDtHangover = false;
         duplexDtHangoverUntilMs = 0L;
     }
 
@@ -87,6 +98,7 @@ public final class AcousticGuard {
     public synchronized void onPlaybackReferenceChunk(byte[] pcm16le, double effectiveLinearGain, long nowMs) {
         boolean wasActive = this.playbackActive;
         this.playbackActive = true;
+        this.hasRefUpdated = true;
         this.lastRefUpdatedMs = nowMs;
         if (pcm16le != null && pcm16le.length >= 2) {
             double rawRms = NorthboundSession.computeRmsDbfs(pcm16le);
@@ -159,10 +171,12 @@ public final class AcousticGuard {
             consecutiveBargeInFrames = Math.max(0, consecutiveBargeInFrames - 1);
         }
 
-        if (consecutiveBargeInFrames >= 3 && (nowMs - lastBargeInTriggeredMs) > 1200L) {
+        if (consecutiveBargeInFrames >= 3
+                && (!hasBargeInTriggered || (nowMs - lastBargeInTriggeredMs) > 1200L)) {
             consecutiveBargeInFrames = 0;
+            hasBargeInTriggered = true;
             lastBargeInTriggeredMs = nowMs;
-            boolean freshRef = (this.lastRefUpdatedMs > 0L)
+            boolean freshRef = this.hasRefUpdated
                     && (nowMs - this.lastRefUpdatedMs) <= 300L
                     && refDb > -50.0;
             boolean refLocked = aecReferenceLocked && freshRef;
@@ -192,7 +206,7 @@ public final class AcousticGuard {
 
     /** {@code true} when the reference level was updated within the last 300 ms. */
     public synchronized boolean isReferenceFresh(long nowMs) {
-        return this.lastRefUpdatedMs > 0L && (nowMs - this.lastRefUpdatedMs) <= 300L;
+        return this.hasRefUpdated && (nowMs - this.lastRefUpdatedMs) <= 300L;
     }
 
     /**
@@ -209,7 +223,7 @@ public final class AcousticGuard {
             boolean anyPlayback,
             boolean aecReferenceLocked,
             long nowMs) {
-        boolean refFresh = (this.lastRefUpdatedMs > 0L)
+        boolean refFresh = this.hasRefUpdated
                 && (nowMs - this.lastRefUpdatedMs) <= 300L
                 && this.lastRefDbfs > -50.0;
         boolean refActive = anyPlayback && (!aecReferenceLocked || refFresh || this.playbackActive);
@@ -217,10 +231,13 @@ public final class AcousticGuard {
         if (!this.duplexRefActive && refActive) {
             this.duplexRefStartedMs = nowMs;
             this.duplexDtRun = 0;
+            this.hasDuplexDtHangover = false;
             this.duplexDtHangoverUntilMs = 0L;
+            this.hasDuplexTail = false;
             this.duplexTailUntilMs = 0L;
         } else if (this.duplexRefActive && !refActive) {
             this.duplexTailUntilMs = nowMs + DUPLEX_TAIL_MS;
+            this.hasDuplexTail = true;
             this.duplexDtRun = 0;
         }
         this.duplexRefActive = refActive;
@@ -228,6 +245,7 @@ public final class AcousticGuard {
         if (refActive) {
             if (!aecReferenceLocked) {
                 this.duplexDtRun = 0;
+                this.hasDuplexDtHangover = false;
                 this.duplexDtHangoverUntilMs = 0L;
                 return true;
             }
@@ -247,18 +265,20 @@ public final class AcousticGuard {
                 this.duplexDtRun++;
                 if (this.duplexDtRun >= DUPLEX_DT_CONFIRM_BLOCKS) {
                     this.duplexDtHangoverUntilMs = nowMs + DUPLEX_DT_HANGOVER_MS;
+                    this.hasDuplexDtHangover = true;
                     return false;
                 }
             } else {
                 this.duplexDtRun = 0;
             }
-            return nowMs >= this.duplexDtHangoverUntilMs;
+            return !this.hasDuplexDtHangover || (nowMs - this.duplexDtHangoverUntilMs) >= 0L;
         }
 
-        if (nowMs < this.duplexTailUntilMs) {
-            return nowMs >= this.duplexDtHangoverUntilMs;
+        if (this.hasDuplexTail && (nowMs - this.duplexTailUntilMs) < 0L) {
+            return !this.hasDuplexDtHangover || (nowMs - this.duplexDtHangoverUntilMs) >= 0L;
         }
         this.duplexDtRun = 0;
+        this.hasDuplexDtHangover = false;
         this.duplexDtHangoverUntilMs = 0L;
         return false;
     }

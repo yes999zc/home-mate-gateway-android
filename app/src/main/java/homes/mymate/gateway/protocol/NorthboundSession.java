@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.protocol;
 
 import java.io.BufferedReader;
@@ -10,7 +12,6 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -39,12 +40,12 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class NorthboundSession {
 
-    public static final int PROTOCOL_V2 = 2;
-    public static final int MIN_PROTOCOL = 0;
-    public static final String GATEWAY_VERSION = "2.6.1";
-    public static final String GATEWAY_NAME = "home-mate-gateway-android " + GATEWAY_VERSION;
-    public static final String PROFILE_VERSION = "android-v2";
-    public static final String AUDIO_PROFILE = "android_farfield_v1";
+    public static final int PROTOCOL_V2 = NorthboundFrames.PROTOCOL_V2;
+    public static final int MIN_PROTOCOL = NorthboundFrames.MIN_PROTOCOL;
+    public static final String GATEWAY_VERSION = NorthboundFrames.GATEWAY_VERSION;
+    public static final String GATEWAY_NAME = NorthboundFrames.GATEWAY_NAME;
+    public static final String PROFILE_VERSION = NorthboundFrames.PROFILE_VERSION;
+    public static final String AUDIO_PROFILE = NorthboundFrames.AUDIO_PROFILE;
 
     private static final long PRESENCE_COALESCE_INTERVAL_MS = 500L;
     public static final int IDLE_PREROLL_CAPACITY_BLOCKS = 24;  // 1.92s @ 80ms/block
@@ -249,7 +250,8 @@ public final class NorthboundSession {
 
     private volatile boolean localOfflineKwsReady = false;
     private volatile boolean prerollFlushInProgress = false;
-    private volatile long uplinkOpenUntilMs = 0L;
+    private volatile boolean uplinkGraceActive = false;
+    private volatile long uplinkOpenUntilNanos = 0L;
     private volatile long prerollVadBackfillBudgetMs = PREROLL_VAD_BACKFILL_BUDGET_MS;
     private final java.util.ArrayDeque<PrerollBlock> idlePrerollRing = new java.util.ArrayDeque<PrerollBlock>(IDLE_PREROLL_CAPACITY_BLOCKS);
     /**
@@ -786,6 +788,24 @@ public final class NorthboundSession {
         return "speaking".equalsIgnoreCase(state) && "full".equalsIgnoreCase(this.duplexMode);
     }
 
+    private void extendUplinkGraceNanosLocked(long nowMonoNs, long durationMs) {
+        long targetNanos = nowMonoNs + Math.max(0L, durationMs) * 1_000_000L;
+        if (!this.uplinkGraceActive || (targetNanos - this.uplinkOpenUntilNanos) > 0L) {
+            this.uplinkOpenUntilNanos = targetNanos;
+        }
+        this.uplinkGraceActive = true;
+    }
+
+    private void setUplinkGraceNanosLocked(long nowMonoNs, long durationMs) {
+        this.uplinkOpenUntilNanos = nowMonoNs + Math.max(0L, durationMs) * 1_000_000L;
+        this.uplinkGraceActive = true;
+    }
+
+    private void clearUplinkGraceLocked() {
+        this.uplinkGraceActive = false;
+        this.uplinkOpenUntilNanos = 0L;
+    }
+
     /**
      * Returns whether PCM {@code audio_chunk} uplink streaming should be open right now.
      * When on-device offline KWS is ready, uplink auto-opens ONLY for active listening/turn states
@@ -801,10 +821,15 @@ public final class NorthboundSession {
         if (allowBargeInPlayback) {
             return true;
         }
-        if (isActiveUplinkAssistantState(this.assistantState)) {
-            return true;
+        synchronized (stateLock) {
+            if (isActiveUplinkAssistantState(this.assistantState)) {
+                return true;
+            }
+            if (!this.uplinkGraceActive) {
+                return false;
+            }
+            return (this.uplinkOpenUntilNanos - clock.monotonicNanos()) >= 0L;
         }
-        return nowWallMs <= this.uplinkOpenUntilMs;
     }
 
     public boolean isPrerollFlushInProgressForTest() {
@@ -969,7 +994,7 @@ public final class NorthboundSession {
                         } else {
                             // Both preroll ring AND keyword are completely drained without any
                             // concurrent closeUplinkGateImmediately(): atomically open live uplink.
-                            this.uplinkOpenUntilMs = Math.max(this.uplinkOpenUntilMs, nowWallMs + WAKE_UPLINK_GRACE_MS);
+                            extendUplinkGraceNanosLocked(clock.monotonicNanos(), WAKE_UPLINK_GRACE_MS);
                             this.prerollFlushInProgress = false;
                             break;
                         }
@@ -1023,7 +1048,7 @@ public final class NorthboundSession {
                 hasBuffered = !idlePrerollRing.isEmpty() && micCapturing && !muted;
                 if (!hasBuffered) {
                     this.assistantState = nextState;
-                    this.uplinkOpenUntilMs = Math.max(this.uplinkOpenUntilMs, nowWallMs + WAKE_UPLINK_GRACE_MS);
+                    extendUplinkGraceNanosLocked(clock.monotonicNanos(), WAKE_UPLINK_GRACE_MS);
                     return 0;
                 }
                 this.prerollFlushInProgress = true;
@@ -1048,7 +1073,7 @@ public final class NorthboundSession {
                             }
                         } else {
                             this.assistantState = nextState;
-                            this.uplinkOpenUntilMs = Math.max(this.uplinkOpenUntilMs, nowWallMs + WAKE_UPLINK_GRACE_MS);
+                            extendUplinkGraceNanosLocked(clock.monotonicNanos(), WAKE_UPLINK_GRACE_MS);
                             this.prerollFlushInProgress = false;
                             openedCleanly = true;
                             break;
@@ -1080,7 +1105,7 @@ public final class NorthboundSession {
         uplinkGateCloseEpoch.incrementAndGet();
         synchronized (uplinkGateLock) {
             synchronized (stateLock) {
-                this.uplinkOpenUntilMs = 0L;
+                clearUplinkGraceLocked();
                 this.prerollFlushInProgress = false;
                 idlePrerollRing.clear();
             }
@@ -1276,54 +1301,23 @@ public final class NorthboundSession {
     }
 
     public static List<String> getDeviceCapabilities() {
-        return getDeviceCapabilities(false);
+        return NorthboundFrames.getDeviceCapabilities();
     }
 
     public static List<String> getDeviceCapabilities(boolean bluetoothSinkSupported) {
-        return getDeviceCapabilities(bluetoothSinkSupported, false);
+        return NorthboundFrames.getDeviceCapabilities(bluetoothSinkSupported);
     }
 
     public static List<String> getDeviceCapabilities(boolean bluetoothSinkSupported, boolean gatewayVad) {
-        return getDeviceCapabilities(bluetoothSinkSupported, gatewayVad, false);
+        return NorthboundFrames.getDeviceCapabilities(bluetoothSinkSupported, gatewayVad);
     }
 
     public static List<String> getDeviceCapabilities(
             boolean bluetoothSinkSupported,
             boolean gatewayVad,
             boolean otaSelfInstall) {
-        List<String> caps = new ArrayList<String>(Arrays.asList(
-                "audio_in",
-                "mic_input",
-                "audio_out",
-                "play_stream",
-                "button",
-                "led",
-                "volume",
-                "volume_control",
-                "remote_mute",
-                "kws_reconfigure",
-                "config_apply_v2",
-                "config_block_kws",
-                "config_block_duplex",
-                // Contract v2: this device parses config_apply(block=audio_eq) and answers with
-                // a receipt whose active_values say what really renders (AudioEqPolicy).
-                "config_block_audio_eq"
-        ));
-        if (bluetoothSinkSupported) {
-            caps.add("bluetooth_sink");
-        }
-        // Additive, only when the gateway VAD engine is verified and published: Core needs no
-        // flag to CONSUME vad_speech, the capability lets a console distinguish "declared but
-        // not yet seen" from "unsupported".
-        if (gatewayVad) {
-            caps.add("gateway_vad");
-        }
-        // Additive, only when the OTA self-install manager is attached: Core gates ota_upgrade
-        // on this so non-R1 paths (browser download page) stay distinguishable.
-        if (otaSelfInstall) {
-            caps.add("ota_self_install");
-        }
-        return caps;
+        return NorthboundFrames.getDeviceCapabilities(
+                bluetoothSinkSupported, gatewayVad, otaSelfInstall);
     }
 
     public void setBluetoothSinkSupported(boolean supported) {
@@ -1384,9 +1378,9 @@ public final class NorthboundSession {
      * while idle, so a bounded window is what lets the confirmation arrive.
      */
     public void openTranscriptConfirmWindow(long durationMs) {
-        long now = System.currentTimeMillis();
+        long nowMonoNs = clock.monotonicNanos();
         synchronized (stateLock) {
-            this.uplinkOpenUntilMs = Math.max(this.uplinkOpenUntilMs, now + Math.max(0L, durationMs));
+            extendUplinkGraceNanosLocked(nowMonoNs, durationMs);
         }
     }
 
@@ -1417,64 +1411,34 @@ public final class NorthboundSession {
     }
 
     public static String computeCapabilityFingerprint(List<String> caps) {
-        List<String> sorted = new ArrayList<String>(caps != null ? caps : getDeviceCapabilities());
-        java.util.Collections.sort(sorted);
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < sorted.size(); i++) {
-            if (i > 0) sb.append(',');
-            sb.append(sorted.get(i));
-        }
-        return fnv1a64Hex(sb.toString());
+        return NorthboundFrames.computeCapabilityFingerprint(caps);
     }
 
     /**
      * Step 1: Send the Northbound v2 {@code hello} handshake frame immediately after TCP connect.
      */
     public void sendHello() throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "hello");
-        frame.put("protocol", Integer.valueOf(PROTOCOL_V2));
-        frame.put("min_protocol", Integer.valueOf(MIN_PROTOCOL));
-        frame.put("supported_versions", Arrays.asList(Integer.valueOf(0), Integer.valueOf(2)));
-        frame.put("gateway", GATEWAY_NAME);
-        frame.put("gateway_version", GATEWAY_VERSION);
-        // Contract v0.36 (additive optional): Core's OTA loop derives "done" from this numeric
-        // readback on the post-install reconnect (parse_hello_version_code -> as_u64). Omitted
-        // when unset so older Cores and hello consumers see exactly the v2.5 shape.
-        Integer vc = this.gatewayVersionCode;
-        if (vc != null) {
-            frame.put("gateway_version_code", vc);
-        }
-        frame.put("aec_tail_ms", Integer.valueOf(aecTailMs));
-        frame.put("profile_version", PROFILE_VERSION);
-        String tok = this.authToken;
-        if (tok != null && !tok.isEmpty()) {
-            frame.put("auth_token", tok);
-        }
-
-        Map<String, Object> dev = new LinkedHashMap<String, Object>();
-        dev.put("stable_id", deviceId);
-        dev.put("model", deviceModel);
-        dev.put("firmware", firmwareVersion);
-        dev.put("capabilities", new ArrayList<String>(getActiveCapabilities()));
-        dev.put("audio_profile", AUDIO_PROFILE);
+        Map<String, Object> vadFacts = null;
         // Additive gateway-VAD facts (ignored by older Cores). Present only while the capability
         // is advertised, so the two can never disagree.
         if (gatewayVadAdvertised) {
-            Map<String, Object> vad = new LinkedHashMap<String, Object>();
-            vad.put("model", LocalVadEngine.MODEL_FILE);
-            vad.put("sha256", LocalVadEngine.MODEL_SHA256);
-            vad.put("threshold", Float.valueOf(LocalVadEngine.THRESHOLD));
-            vad.put("gain", Float.valueOf(LocalVadEngine.INPUT_GAIN));
-            vad.put("block_aligned", Boolean.TRUE);
-            vad.put("mode", localVadEngine != null ? localVadEngine.getMode().id : LocalVadEngine.DEFAULT_MODE.id);
-            dev.put("vad", vad);
+            vadFacts = new LinkedHashMap<String, Object>();
+            vadFacts.put("model", LocalVadEngine.MODEL_FILE);
+            vadFacts.put("sha256", LocalVadEngine.MODEL_SHA256);
+            vadFacts.put("threshold", Float.valueOf(LocalVadEngine.THRESHOLD));
+            vadFacts.put("gain", Float.valueOf(LocalVadEngine.INPUT_GAIN));
+            vadFacts.put("block_aligned", Boolean.TRUE);
+            vadFacts.put("mode", localVadEngine != null ? localVadEngine.getMode().id : LocalVadEngine.DEFAULT_MODE.id);
         }
-
-        List<Object> devices = new ArrayList<Object>(1);
-        devices.add(dev);
-        frame.put("devices", devices);
-
+        Map<String, Object> frame = NorthboundFrames.buildHelloFrame(
+                this.gatewayVersionCode,
+                aecTailMs,
+                this.authToken,
+                deviceId,
+                deviceModel,
+                firmwareVersion,
+                getActiveCapabilities(),
+                vadFacts);
         sendFrame(frame);
     }
 
@@ -1694,7 +1658,7 @@ public final class NorthboundSession {
                         "invalid duplex_requested=" + requestedDuplex + " (state unchanged)");
             } else if (!isActiveUplinkAssistantState(this.assistantState)
                     && "speaking".equalsIgnoreCase(this.assistantState)) {
-                this.uplinkOpenUntilMs = 0L;
+                clearUplinkGraceLocked();
             }
         }
         if (applied == null) {
@@ -1891,21 +1855,23 @@ public final class NorthboundSession {
             // flush up to 480ms (6 blocks) of recent buffered speech in monotonic seq order
             // BEFORE reopening live uplink so opening syllables are never swallowed.
             flushRecentPrerollOnListeningResume(
-                    System.currentTimeMillis(), SPEAKING_RESUME_PREROLL_MAX_BLOCKS, state);
+                    clock.monotonicNanos() / 1_000_000L, SPEAKING_RESUME_PREROLL_MAX_BLOCKS, state);
         } else {
-            this.assistantState = state;
-            if (nowActive) {
-                this.uplinkOpenUntilMs = Math.max(this.uplinkOpenUntilMs, System.currentTimeMillis() + WAKE_UPLINK_GRACE_MS);
-            } else if ("idle".equalsIgnoreCase(state)) {
-                if (wasActive) {
-                    this.uplinkOpenUntilMs = System.currentTimeMillis() + IDLE_TAIL_GRACE_MS;
+            synchronized (stateLock) {
+                this.assistantState = state;
+                if (nowActive) {
+                    extendUplinkGraceNanosLocked(clock.monotonicNanos(), WAKE_UPLINK_GRACE_MS);
+                } else if ("idle".equalsIgnoreCase(state)) {
+                    if (wasActive) {
+                        setUplinkGraceNanosLocked(clock.monotonicNanos(), IDLE_TAIL_GRACE_MS);
+                    } else {
+                        clearUplinkGraceLocked();
+                    }
                 } else {
-                    this.uplinkOpenUntilMs = 0L;
+                    // Non-listening states ("music", "paused", "error", half-duplex "speaking"):
+                    // close wake grace immediately so continuous raw mic PCM stops streaming.
+                    clearUplinkGraceLocked();
                 }
-            } else {
-                // Non-listening states ("music", "paused", "error", half-duplex "speaking"):
-                // close wake grace immediately so continuous raw mic PCM stops streaming.
-                this.uplinkOpenUntilMs = 0L;
             }
         }
         listener.onAssistantStateChanged(state);
@@ -2099,13 +2065,7 @@ public final class NorthboundSession {
      * such as {@code "protocol_no_intersection: peer accepts [...], this side accepts [...]"}).
      */
     public static boolean isBackoffRejectReason(String reason) {
-        if (reason == null) {
-            return false;
-        }
-        String r = reason.trim().toLowerCase(Locale.US);
-        return "unauthorized".equals(r)
-                || "device_id_reserved".equals(r)
-                || r.startsWith("protocol_no_intersection");
+        return NorthboundFrames.isBackoffRejectReason(reason);
     }
 
     private void onConfigValidateFrame(Map<String, Object> frame) throws IOException {
@@ -2171,26 +2131,19 @@ public final class NorthboundSession {
             }
             String blockHash = MiniJson.getString(frame, "block_hash", computeBlockHash(block, merged));
 
-            resp.put("type", "config_validated");
-            resp.put("request_id", requestId);
-            resp.put("device", deviceId);
-            resp.put("block", block);
-            resp.put("schema_version", Integer.valueOf(schemaVersion));
-            resp.put("block_hash", blockHash);
-            resp.put("ok", Boolean.valueOf(supported && blockers.isEmpty()));
-            resp.put("supported", Boolean.valueOf(supported));
-            resp.put("blockers", blockers);
-            resp.put("state", !supported ? "unsupported" : (blockers.isEmpty() ? "validated" : "failed"));
-            if (supported && !blockers.isEmpty()) {
-                resp.put("retryable", Boolean.valueOf(fenceFailed));
-            }
-            resp.put("gateway_boot_id", gatewayBootId);
-            resp.put("state_revision", Long.valueOf(stateRevision));
-            // Mirror the Hello-time conditional: the fingerprint must be computed over the SAME
-            // advertised capability list (incl. gateway_vad when published) as sendHello() /
-            // sendConfigState(), never the static default list (diagnostic-only divergence).
-            resp.put("capability_fingerprint", computeCapabilityFingerprint(getActiveCapabilities()));
-            resp.put("ts", Long.valueOf(nowMs()));
+            resp = NorthboundFrames.buildConfigValidatedFrame(
+                    requestId,
+                    deviceId,
+                    block,
+                    schemaVersion,
+                    blockHash,
+                    supported,
+                    blockers,
+                    fenceFailed,
+                    gatewayBootId,
+                    stateRevision,
+                    computeCapabilityFingerprint(getActiveCapabilities()),
+                    nowMs());
         }
         sendFrame(resp);
     }
@@ -2454,7 +2407,7 @@ public final class NorthboundSession {
                     }
                     if (!isActiveUplinkAssistantState(this.assistantState)
                             && "speaking".equalsIgnoreCase(this.assistantState)) {
-                        this.uplinkOpenUntilMs = 0L;
+                        clearUplinkGraceLocked();
                     }
                     notifyDuplexApplied = true;
                     appliedDuplexMode = this.duplexMode;
@@ -2476,55 +2429,37 @@ public final class NorthboundSession {
                 blockActiveHashes.put(block, hash);
             }
 
-            receipt.put("type", "config_receipt");
-            receipt.put("device", deviceId);
-            receipt.put("core_node_id", coreNodeId);
-            receipt.put("data_epoch", Long.valueOf(dataEpoch));
-            receipt.put("application_id", applicationId);
-            receipt.put("operation_id", operationId);
-            receipt.put("desired_revision", Long.valueOf(desiredRevision));
-            receipt.put("block_generation", Long.valueOf(blockGen));
-            receipt.put("block", block);
-            receipt.put("schema_version", Integer.valueOf(schemaVersion));
-            receipt.put("block_hash", hash);
-            // Match Linux gateway wire schema (`status` + `error_code`), parsed by hm-core
-            // GatewayFrame::ConfigReceipt via #[serde(alias = "status")] / #[serde(alias = "error_code")].
-            // Note: never emit duplicate `state`+`status` or `reason`+`error_code` keys in the same
-            // JSON object, which serde_json rejects with `duplicate field`.
-            receipt.put("status", overallStatus);
-            if (overallErrorCode != null) {
-                receipt.put("error_code", overallErrorCode);
-            }
+            Map<String, Object> evidence = null;
             if (superseded && supersededDetail != null) {
-                Map<String, Object> ev = new LinkedHashMap<String, Object>();
-                ev.put("reason", supersededDetail);
-                receipt.put("evidence", ev);
-            }
-            if (!overallFailed && "audio_eq".equals(block) && eqResult != null
+                evidence = new LinkedHashMap<String, Object>();
+                evidence.put("reason", supersededDetail);
+            } else if (!overallFailed && "audio_eq".equals(block) && eqResult != null
                     && eqResult.detail != null && !eqResult.detail.isEmpty()) {
-                Map<String, Object> ev = new LinkedHashMap<String, Object>();
-                ev.put("detail", eqResult.detail);
-                receipt.put("evidence", ev);
+                evidence = new LinkedHashMap<String, Object>();
+                evidence.put("detail", eqResult.detail);
             }
-            if (fenceFailed) {
-                receipt.put("retryable", Boolean.TRUE);
-            } else if (overallFailed) {
-                receipt.put("retryable", Boolean.FALSE);
-            }
-            receipt.put("gateway_boot_id", gatewayBootId);
-            receipt.put("state_revision", Long.valueOf(stateRevision));
-            if (!overallFailed) {
-                receipt.put("persisted_hash", hash);
-                receipt.put("active_hash", hash);
-            } else {
-                String prevHash = blockActiveHashes.get(block);
-                if (prevHash != null && !prevHash.isEmpty()) {
-                    receipt.put("persisted_hash", prevHash);
-                    receipt.put("active_hash", prevHash);
-                }
-            }
-            receipt.put("active_values", activeMap);
-            receipt.put("ts", Long.valueOf(nowMs()));
+            String persistedOrActiveHash = !overallFailed ? hash : blockActiveHashes.get(block);
+            receipt = NorthboundFrames.buildConfigReceiptFrame(
+                    deviceId,
+                    coreNodeId,
+                    dataEpoch,
+                    applicationId,
+                    operationId,
+                    desiredRevision,
+                    blockGen,
+                    block,
+                    schemaVersion,
+                    hash,
+                    overallStatus,
+                    overallErrorCode,
+                    evidence,
+                    fenceFailed,
+                    overallFailed,
+                    gatewayBootId,
+                    stateRevision,
+                    persistedOrActiveHash,
+                    activeMap,
+                    nowMs());
         }
 
         if (appliedSnapshot != null) {
@@ -2542,14 +2477,7 @@ public final class NorthboundSession {
     // =========================================================================
 
     public void sendMicReport(boolean active) throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "mic_report");
-        frame.put("device", deviceId);
-        frame.put("active", Boolean.valueOf(active));
-        frame.put("layout", "mono");
-        frame.put("sample_rate", Integer.valueOf(16000));
-        frame.put("channels", Integer.valueOf(1));
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildMicReportFrame(deviceId, active));
     }
 
     public void sendModeReport() throws IOException {
@@ -2557,36 +2485,12 @@ public final class NorthboundSession {
         synchronized (stateLock) {
             mode = duplexMode;
         }
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "mode_report");
-        frame.put("device", deviceId);
-
-        Map<String, Object> duplex = new LinkedHashMap<String, Object>();
-        duplex.put("capability", "full");
-        duplex.put("requested", mode);
-        duplex.put("negotiated", mode);
-        duplex.put("effective", mode);
-        frame.put("duplex", duplex);
-
-        Map<String, Object> aec = new LinkedHashMap<String, Object>();
-        aec.put("owner", "device");
-        aec.put("reference", "voice_communication");
-        frame.put("aec", aec);
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildModeReportFrame(deviceId, mode));
     }
 
     public void sendMuteState(String source, String taskId) throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "mute_state");
-        frame.put("device", deviceId);
-        frame.put("ts", Long.valueOf(nowMs()));
-        frame.put("seq", Long.valueOf(nextSeq()));
-        frame.put("muted", Boolean.valueOf(muted));
-        frame.put("source", source != null ? source : "user");
-        if (taskId != null) {
-            frame.put("task_id", taskId);
-        }
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildMuteStateFrame(
+                deviceId, nowMs(), nextSeq(), muted, source, taskId));
     }
 
     public void setMutedAndReport(boolean nextMuted, String source) throws IOException {
@@ -2610,43 +2514,16 @@ public final class NorthboundSession {
             this.bluetoothPeerName = cleanPeer;
             this.bluetoothDiscoverable = discoverable;
         }
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "bluetooth_state");
-        frame.put("device", deviceId);
-        frame.put("ts", Long.valueOf(nowMs()));
-        frame.put("seq", Long.valueOf(nextSeq()));
-        frame.put("enabled", Boolean.valueOf(enabled));
-        frame.put("connected", Boolean.valueOf(connected));
-        frame.put("peer_name", cleanPeer);
-        frame.put("discoverable", Boolean.valueOf(discoverable));
-        frame.put("source", source != null ? source : "hardware");
-        if (taskId != null) {
-            frame.put("task_id", taskId);
-        }
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildBluetoothStateFrame(
+                deviceId, nowMs(), nextSeq(), enabled, connected, cleanPeer, discoverable, source, taskId));
     }
 
     public void sendVolumeReceipt(String taskId, double effectiveVolume, String stage) throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "volume_receipt");
-        frame.put("task_id", taskId);
-        frame.put("effective", Double.valueOf(effectiveVolume));
-        frame.put("unit", "linear");
-        frame.put("stage", stage);
-        frame.put("device", deviceId);
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildVolumeReceiptFrame(deviceId, taskId, effectiveVolume, stage));
     }
 
     public void sendPlayReceipt(String taskId, String stage, String detail) throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "play_receipt");
-        frame.put("task_id", taskId);
-        frame.put("stage", stage);
-        if (detail != null) {
-            frame.put("detail", detail);
-        }
-        frame.put("ts", Long.valueOf(nowMs()));
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildPlayReceiptFrame(taskId, stage, detail, nowMs()));
     }
 
     public void sendPlayStreaming(String taskId) throws IOException {
@@ -2701,17 +2578,8 @@ public final class NorthboundSession {
         // Emit play_receipt("device_confirmed") only on actual hardware drain completion
         sendPlayReceipt(taskId, "device_confirmed", null);
 
-        String basis = ("written".equals(progressBasis) || "hw_delay".equals(progressBasis))
-                ? progressBasis : "written";
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "play_finished");
-        frame.put("device", deviceId);
-        frame.put("task_id", taskId);
-        frame.put("played_ms", Long.valueOf(playedMs));
-        frame.put("consumed_ms", Long.valueOf(playedMs));
-        frame.put("progress_basis", basis);
-        frame.put("ts", Long.valueOf(nowMs()));
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildPlayFinishedFrame(
+                deviceId, taskId, playedMs, progressBasis, nowMs()));
     }
 
     public void sendStopReceipt(String taskId, String stage, long playedMs, long consumedMs, String detail) throws IOException {
@@ -2725,26 +2593,12 @@ public final class NorthboundSession {
             long consumedMs,
             String basis,
             String detail) throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "stop_receipt");
-        frame.put("task_id", taskId != null ? taskId : "stop:0");
-        frame.put("stage", stage);
-        frame.put("played_ms", Long.valueOf(playedMs));
-        frame.put("consumed_ms", Long.valueOf(consumedMs));
-        frame.put("progress_basis", basis != null ? basis : "hw_delay");
-        if (detail != null) {
-            frame.put("detail", detail);
-        }
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildStopReceiptFrame(
+                taskId, stage, playedMs, consumedMs, basis, detail));
     }
 
     public void sendStopReceiptUnknown(String taskId, String detail) throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "stop_receipt");
-        frame.put("task_id", taskId != null ? taskId : "stop:0");
-        frame.put("stage", "unknown");
-        frame.put("detail", detail != null ? detail : "not_found");
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildStopReceiptUnknownFrame(taskId, detail));
     }
 
     public void sendKwsDeployReceipt(
@@ -2754,18 +2608,9 @@ public final class NorthboundSession {
             String detail,
             int localExitCount,
             String intentsHash) throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "kws_deploy_receipt");
-        frame.put("device", deviceId);
-        frame.put("accepted", Boolean.valueOf(accepted));
-        frame.put("hash", hash);
-        frame.put("keywords", Integer.valueOf(keywordCount));
-        frame.put("detail", detail);
-        frame.put("local_exit", Integer.valueOf(localExitCount));
-        frame.put("intents_hash", intentsHash != null ? intentsHash : "");
-        frame.put("threshold", Double.valueOf(kwsThreshold));
-        frame.put("score", Double.valueOf(kwsScore));
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildKwsDeployReceiptFrame(
+                deviceId, accepted, hash, keywordCount, detail, localExitCount,
+                intentsHash, kwsThreshold, kwsScore));
     }
 
     /**
@@ -2777,13 +2622,7 @@ public final class NorthboundSession {
      */
     public void sendOtaProgress(String stage, Long percent, String error, Long versionCode)
             throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "ota_progress");
-        frame.put("stage", stage);
-        frame.put("percent", percent);
-        frame.put("error", error);
-        frame.put("version_code", versionCode);
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildOtaProgressFrame(stage, percent, error, versionCode));
     }
 
     public void sendKwsReport(String state, String detail) throws IOException {
@@ -2804,21 +2643,11 @@ public final class NorthboundSession {
             }
             localExit = retreatKeywords.size();
         }
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "kws_report");
-        frame.put("device", deviceId);
-        frame.put("state", state);
-        frame.put("detail", detail);
-        frame.put("loaded_hash", hash);
-        frame.put("loaded_ms", Long.valueOf(nowMs()));
-        frame.put("local_exit", Integer.valueOf(localExit));
-        frame.put("threshold", Double.valueOf(kwsThreshold));
-        frame.put("score", Double.valueOf(kwsScore));
-        if (eng != null) {
-            frame.put("detections", Long.valueOf(eng.getDetectionCount()));
-            frame.put("restarts", Long.valueOf(eng.getRestartCount()));
-        }
-        sendFrame(frame);
+        Long detections = eng != null ? Long.valueOf(eng.getDetectionCount()) : null;
+        Long restarts = eng != null ? Long.valueOf(eng.getRestartCount()) : null;
+        sendFrame(NorthboundFrames.buildKwsReportFrame(
+                deviceId, state, detail, hash, nowMs(), localExit, kwsThreshold, kwsScore,
+                detections, restarts));
     }
 
     /**
@@ -2871,46 +2700,16 @@ public final class NorthboundSession {
                 : ("healthy".equalsIgnoreCase(effectiveHealth)
                         ? "ok"
                         : ("unknown".equalsIgnoreCase(effectiveHealth) ? "aec_disabled" : "degraded"));
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "echo_health");
-        frame.put("device", deviceId);
-        frame.put("health", effectiveHealth);
-        frame.put("degraded_ms", Long.valueOf(Math.max(0L, degradedMs)));
-        frame.put("reason", effectiveReason);
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildEchoHealthFrame(
+                deviceId, effectiveHealth, degradedMs, effectiveReason));
     }
 
     public void sendConfigState(String requestId) throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
+        Map<String, Object> frame;
         List<String> caps = getActiveCapabilities();
         LocalKwsEngine eng = this.localKwsEngine;
         String liveDiskKwsHash = (eng != null) ? eng.getCurrentKeywordsHash() : null;
         synchronized (stateLock) {
-            frame.put("type", "config_state");
-            if (requestId != null && !requestId.trim().isEmpty()) {
-                frame.put("request_id", requestId.trim());
-            }
-            frame.put("device", deviceId);
-            frame.put("gateway_boot_id", gatewayBootId);
-            frame.put("state_revision", Long.valueOf(stateRevision));
-            frame.put("capability_fingerprint", computeCapabilityFingerprint(caps));
-            frame.put("capabilities", new ArrayList<String>(caps));
-
-            Map<String, Object> blockSchemas = new LinkedHashMap<String, Object>();
-            blockSchemas.put("kws", Integer.valueOf(1));
-            blockSchemas.put("duplex", Integer.valueOf(1));
-            frame.put("block_schemas", blockSchemas);
-
-            Map<String, Object> bounds = new LinkedHashMap<String, Object>();
-            Map<String, Object> kwsBounds = new LinkedHashMap<String, Object>();
-            kwsBounds.put("threshold", Arrays.asList(Double.valueOf(0.0), Double.valueOf(1.0)));
-            kwsBounds.put("score", Arrays.asList(Double.valueOf(0.0), Double.valueOf(20.0)));
-            bounds.put("kws", kwsBounds);
-            Map<String, Object> duplexBounds = new LinkedHashMap<String, Object>();
-            duplexBounds.put("modes", Arrays.asList("half", "full"));
-            bounds.put("duplex", duplexBounds);
-            frame.put("bounds", bounds);
-
             List<Object> blocksList = new ArrayList<Object>();
             for (Map.Entry<String, Map<String, Object>> entry : configBlocks.entrySet()) {
                 String blockName = entry.getKey();
@@ -2946,8 +2745,8 @@ public final class NorthboundSession {
                 blockState.put("state", blockStatus);
                 blocksList.add(blockState);
             }
-            frame.put("blocks", blocksList);
-            frame.put("ts", Long.valueOf(nowMs()));
+            frame = NorthboundFrames.buildConfigStateFrame(
+                    requestId, deviceId, gatewayBootId, stateRevision, caps, blocksList, nowMs());
         }
         sendFrame(frame);
     }
@@ -2962,14 +2761,8 @@ public final class NorthboundSession {
             String inputId,
             long startSample,
             long endSample) {
-        Map<String, Object> origin = new LinkedHashMap<String, Object>();
-        origin.put("kind", "audio");
-        origin.put("capture_epoch", captureEpoch);
-        origin.put("ticket", ticket);
-        origin.put("input_id", inputId);
-        origin.put("start_sample", Long.valueOf(startSample));
-        origin.put("end_sample", Long.valueOf(endSample));
-        return origin;
+        return NorthboundFrames.buildAudioOrigin(
+                captureEpoch, ticket, inputId, startSample, endSample);
     }
 
     /**
@@ -2983,11 +2776,8 @@ public final class NorthboundSession {
             String inputId,
             long startSample,
             long endSample) {
-        Map<String, Object> leased = new LinkedHashMap<String, Object>();
-        leased.put("kind", "leased");
-        leased.put("lease", lease);
-        leased.put("origin", buildAudioOrigin(captureEpoch, ticket, inputId, startSample, endSample));
-        return leased;
+        return NorthboundFrames.buildLeasedAudioOrigin(
+                lease, captureEpoch, ticket, inputId, startSample, endSample);
     }
 
     /**
@@ -3050,52 +2840,34 @@ public final class NorthboundSession {
             }
         }
 
-        Map<String, Object> chunkFrame = new LinkedHashMap<String, Object>();
-        chunkFrame.put("type", "audio_chunk");
-        chunkFrame.put("device", deviceId);
         // Emit InputOrigin::Leased(InputOrigin::Audio) whenever hm-core issued a capture lease via
         // mic_session. When unleased (current hm-core wire without mic_session.lease), omit origin
         // so Core parses InputOrigin::Legacy; bare unleased InputOrigin::Audio is rejected forever
         // by hm-core participation.rs (`_ => !self.strict_capture`) after the first session close.
+        Map<String, Object> origin = null;
         if (lease != null && !lease.isEmpty()
                 && epoch != null && !epoch.isEmpty()
                 && ticket != null && !ticket.isEmpty()
                 && inputId != null && !inputId.isEmpty()
                 && startSample < endSample) {
-            chunkFrame.put("origin", buildLeasedAudioOrigin(lease, epoch, ticket, inputId, startSample, endSample));
+            origin = buildLeasedAudioOrigin(lease, epoch, ticket, inputId, startSample, endSample);
         }
-        chunkFrame.put("ts", Long.valueOf(tsMs));
-        chunkFrame.put("seq", Long.valueOf(nextSeq()));
-        chunkFrame.put("pcm_b64", Base64Codec.encodeToString(pcm16leBytes));
-        chunkFrame.put("format", "s16le");
-        chunkFrame.put("sample_rate", Integer.valueOf(16000));
-        chunkFrame.put("channels", Integer.valueOf(1));
-        chunkFrame.put("layout", "mono");
-        if (echoGated != null) {
-            chunkFrame.put("echo_gated", echoGated);
-        }
-        if (vadSpeech != null) {
-            chunkFrame.put("vad_speech", vadSpeech);
-        }
-        sendFrame(chunkFrame);
+        sendFrame(NorthboundFrames.buildAudioChunkFrame(
+                deviceId,
+                origin,
+                tsMs,
+                nextSeq(),
+                Base64Codec.encodeToString(pcm16leBytes),
+                echoGated,
+                vadSpeech));
 
         if (emitPresence) {
             double snrDb = Math.max(0.0, rmsDbfs - noiseFloorDbfs);
             boolean clipped = isClipped(pcm16leBytes);
             long durationMs = Math.max(10L, (sampleCount * 1000L) / 16000L);
-
-            Map<String, Object> presenceFrame = new LinkedHashMap<String, Object>();
-            presenceFrame.put("type", "near_end_presence");
-            presenceFrame.put("device", deviceId);
-            presenceFrame.put("ts_ms", Long.valueOf(tsMs));
-            presenceFrame.put("duration_ms", Long.valueOf(durationMs));
-            presenceFrame.put("rms_dbfs", Double.valueOf(round2(rmsDbfs)));
-            presenceFrame.put("noise_floor_dbfs", Double.valueOf(round2(noiseFloorDbfs)));
-            presenceFrame.put("snr_db", Double.valueOf(round2(snrDb)));
-            presenceFrame.put("clipped", Boolean.valueOf(clipped));
-            presenceFrame.put("echo_health", currentEchoHealth());
-            presenceFrame.put("profile_version", PROFILE_VERSION);
-            sendFrame(presenceFrame);
+            sendFrame(NorthboundFrames.buildNearEndPresenceFrame(
+                    deviceId, tsMs, durationMs, rmsDbfs, noiseFloorDbfs, snrDb, clipped,
+                    currentEchoHealth()));
         }
     }
 
@@ -3104,13 +2876,7 @@ public final class NorthboundSession {
      * synthetic {@code keyword} frame).
      */
     public void sendWake(String keyword, double score, String source) throws IOException {
-        long tsMs = nowMs();
-        Map<String, Object> wakeFrame = new LinkedHashMap<String, Object>();
-        wakeFrame.put("type", "wake");
-        wakeFrame.put("device", deviceId);
-        wakeFrame.put("ts", Long.valueOf(tsMs));
-        wakeFrame.put("seq", Long.valueOf(nextSeq()));
-        sendFrame(wakeFrame);
+        sendFrame(NorthboundFrames.buildWakeFrame(deviceId, nowMs(), nextSeq()));
     }
 
     /**
@@ -3162,9 +2928,6 @@ public final class NorthboundSession {
             }
         }
 
-        Map<String, Object> kwFrame = new LinkedHashMap<String, Object>();
-        kwFrame.put("type", "keyword");
-        kwFrame.put("device", deviceId);
         String lease;
         String epoch;
         String ticket;
@@ -3177,6 +2940,7 @@ public final class NorthboundSession {
             inputId = this.captureInputId;
             cursor = this.nextSampleCursor;
         }
+        Map<String, Object> origin = null;
         if (lease != null && !lease.isEmpty()
                 && epoch != null && !epoch.isEmpty()
                 && ticket != null && !ticket.isEmpty()
@@ -3185,34 +2949,13 @@ public final class NorthboundSession {
             long endSample = Math.max(durSamples, cursor);
             long startSample = Math.max(0L, endSample - durSamples);
             if (startSample < endSample) {
-                kwFrame.put("origin", buildLeasedAudioOrigin(lease, epoch, ticket, inputId, startSample, endSample));
+                origin = buildLeasedAudioOrigin(lease, epoch, ticket, inputId, startSample, endSample);
             }
         }
-        kwFrame.put("ts", Long.valueOf(tsMs));
-        kwFrame.put("seq", Long.valueOf(nextSeq()));
-        kwFrame.put("keyword", hit.keyword);
-        if (hit.fedMs > 0) {
-            kwFrame.put("fed_ms", Long.valueOf(hit.fedMs));
-        }
-        kwFrame.put("self_heard", Boolean.valueOf(selfHeard));
-        kwFrame.put("rms_dbfs", Double.valueOf(round2(rmsDbfs)));
-        kwFrame.put("lag_ms", Long.valueOf(Math.max(0L, hit.lagMs)));
-        if (hit.tier != null && !hit.tier.isEmpty()) {
-            kwFrame.put("kws_tier", hit.tier);
-        }
-        if (wireClass != null && !wireClass.isEmpty()) {
-            kwFrame.put("class", wireClass);
-        }
-        if (hit.wakeDurMs > 0) {
-            kwFrame.put("wake_dur_ms", Long.valueOf(hit.wakeDurMs));
-        }
-        if (hit.maxGapMs > 0) {
-            kwFrame.put("max_gap_ms", Long.valueOf(hit.maxGapMs));
-        }
-        if (hit.l2Passed != null) {
-            kwFrame.put("l2_passed", hit.l2Passed);
-        }
-        sendFrame(kwFrame);
+        sendFrame(NorthboundFrames.buildKeywordFrame(
+                deviceId, origin, tsMs, nextSeq(), hit.keyword, hit.fedMs, selfHeard,
+                rmsDbfs, hit.lagMs, hit.tier, wireClass, hit.wakeDurMs, hit.maxGapMs,
+                hit.l2Passed));
     }
 
     /**
@@ -3241,33 +2984,21 @@ public final class NorthboundSession {
                 }
             }
             if (taskId != null) {
-                Map<String, Object> stoppedFrame = new LinkedHashMap<String, Object>();
-                stoppedFrame.put("type", "stopped_locally");
-                stoppedFrame.put("device", deviceId);
-                stoppedFrame.put("task_id", taskId);
-                stoppedFrame.put("reason", "barge_in_onset");
-                stoppedFrame.put("played_ms", Long.valueOf(playedMs));
-                stoppedFrame.put("latency_ms", Long.valueOf(Math.max(1L, latencyMs)));
-                stoppedFrame.put("ahead_ms", Long.valueOf(0L));
-                stoppedFrame.put("ts", Long.valueOf(tsMs));
-                sendFrame(stoppedFrame);
+                sendFrame(NorthboundFrames.buildStoppedLocallyFrame(
+                        deviceId, taskId, "barge_in_onset", playedMs, latencyMs, tsMs));
             }
         }
 
-        Map<String, Object> bargeFrame = new LinkedHashMap<String, Object>();
-        bargeFrame.put("type", "barge_in");
-        bargeFrame.put("device", deviceId);
-        bargeFrame.put("ts", Long.valueOf(tsMs));
-        bargeFrame.put("seq", Long.valueOf(nextSeq()));
-        bargeFrame.put("pcm_b64", Base64Codec.encodeToString(fact.prerollPcm16le));
-        bargeFrame.put("sample_rate", Integer.valueOf(16000));
-        bargeFrame.put("channels", Integer.valueOf(1));
-        bargeFrame.put("corr", Double.valueOf(round2(fact.corr)));
-        bargeFrame.put("energy_db", Double.valueOf(round2(fact.energyDb)));
-        bargeFrame.put("ref_db", Double.valueOf(round2(fact.refDb)));
-        bargeFrame.put("residual_db", Double.valueOf(round2(fact.residualDb)));
-        bargeFrame.put("ref_locked", Boolean.valueOf(fact.refLocked));
-        sendFrame(bargeFrame);
+        sendFrame(NorthboundFrames.buildBargeInFrame(
+                deviceId,
+                tsMs,
+                nextSeq(),
+                Base64Codec.encodeToString(fact.prerollPcm16le),
+                fact.corr,
+                fact.energyDb,
+                fact.refDb,
+                fact.residualDb,
+                fact.refLocked));
     }
 
     /**
@@ -3334,20 +3065,11 @@ public final class NorthboundSession {
             this.assistantState = "idle";
 
             // 1. local_exit_flushed FIRST (before keyword tears down core session ownership)
-            Map<String, Object> exitFrame = new LinkedHashMap<String, Object>();
-            exitFrame.put("type", "local_exit_flushed");
-            exitFrame.put("device", deviceId);
-            exitFrame.put("keyword", kw);
-            exitFrame.put("ts", Long.valueOf(tsMs));
-            exitFrame.put("latency_ms", Long.valueOf(Math.max(1L, latencyMs)));
-            exitFrame.put("channels", chs);
-            sendFrame(exitFrame);
+            sendFrame(NorthboundFrames.buildLocalExitFlushedFrame(
+                    deviceId, kw, tsMs, latencyMs, chs));
         }
 
         // 2. keyword fact (seq is required by hm-core GatewayFrame::Keyword)
-        Map<String, Object> kwFrame = new LinkedHashMap<String, Object>();
-        kwFrame.put("type", "keyword");
-        kwFrame.put("device", deviceId);
         String lease;
         String epoch;
         String ticket;
@@ -3360,6 +3082,7 @@ public final class NorthboundSession {
             inputId = this.captureInputId;
             cursor = this.nextSampleCursor;
         }
+        Map<String, Object> origin = null;
         if (lease != null && !lease.isEmpty()
                 && epoch != null && !epoch.isEmpty()
                 && ticket != null && !ticket.isEmpty()
@@ -3375,40 +3098,19 @@ public final class NorthboundSession {
                     // captured under our live answer. Core matches capture_epoch/ticket and
                     // interval intersection, then checks play_id is a live answer of the
                     // current participation generation before honouring the self-heard veto.
-                    Map<String, Object> overlap = new LinkedHashMap<String, Object>();
-                    overlap.put("play_id", voiceOverlapId);
-                    overlap.put("capture_epoch", epoch);
-                    overlap.put("ticket", ticket);
-                    overlap.put("start_sample", Long.valueOf(startSample));
-                    overlap.put("end_sample", Long.valueOf(endSample));
-                    leased.put("overlap", overlap);
+                    leased.put("overlap", NorthboundFrames.buildPlaybackOverlap(
+                            voiceOverlapId, epoch, ticket, startSample, endSample));
                 }
-                kwFrame.put("origin", leased);
+                origin = leased;
             }
         }
-        kwFrame.put("ts", Long.valueOf(tsMs));
-        kwFrame.put("seq", Long.valueOf(nextSeq()));
-        kwFrame.put("keyword", kw);
-        if (fedMs > 0) {
-            kwFrame.put("fed_ms", Long.valueOf(fedMs));
-        }
-        kwFrame.put("self_heard", Boolean.valueOf(selfHeard));
-        kwFrame.put("rms_dbfs", Double.valueOf(round2(rmsDbfs)));
-        kwFrame.put("lag_ms", Long.valueOf(Math.max(0L, lagMs)));
-        if (wireClass != null && !wireClass.isEmpty()) {
-            kwFrame.put("class", wireClass);
-        }
-        sendFrame(kwFrame);
+        sendFrame(NorthboundFrames.buildKeywordFrame(
+                deviceId, origin, tsMs, nextSeq(), kw, fedMs, selfHeard,
+                rmsDbfs, lagMs, null, wireClass, 0L, 0L, null));
     }
 
     public void sendButton(String action) throws IOException {
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "button");
-        frame.put("device", deviceId);
-        frame.put("ts", Long.valueOf(nowMs()));
-        frame.put("seq", Long.valueOf(nextSeq()));
-        frame.put("action", action);
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildButtonFrame(deviceId, nowMs(), nextSeq(), action));
     }
 
     /**
@@ -3424,33 +3126,16 @@ public final class NorthboundSession {
         }
         long tsMs = nowMs();
         if (prependWake) {
-            Map<String, Object> wakeFrame = new LinkedHashMap<String, Object>();
-            wakeFrame.put("type", "wake");
-            wakeFrame.put("device", deviceId);
-            wakeFrame.put("ts", Long.valueOf(tsMs));
-            wakeFrame.put("seq", Long.valueOf(nextSeq()));
-            sendFrame(wakeFrame);
+            sendFrame(NorthboundFrames.buildWakeFrame(deviceId, tsMs, nextSeq()));
         }
 
-        Map<String, Object> frame = new LinkedHashMap<String, Object>();
-        frame.put("type", "utterance");
-        frame.put("device", deviceId);
-        frame.put("ts", Long.valueOf(tsMs));
-        frame.put("seq", Long.valueOf(nextSeq()));
-        frame.put("source", source != null ? source : "android_ui");
-        frame.put("text", text.trim());
-        sendFrame(frame);
+        sendFrame(NorthboundFrames.buildUtteranceFrame(
+                deviceId, tsMs, nextSeq(), source, text.trim()));
     }
 
     /** Redacts {@code "auth_token"} values from JSON frames before writing diagnostic logs (M-1). */
     public static String redactSensitiveFrameJson(String rawJson) {
-        if (rawJson == null || rawJson.isEmpty()) {
-            return "";
-        }
-        if (!rawJson.contains("\"auth_token\"")) {
-            return rawJson;
-        }
-        return rawJson.replaceAll("\"auth_token\"\\s*:\\s*\"(?:\\\\.|[^\"\\\\])*\"", "\"auth_token\":\"[REDACTED]\"");
+        return NorthboundFrames.redactSensitiveFrameJson(rawJson);
     }
 
     private void sendFrame(Map<String, Object> frame) throws IOException {
@@ -3563,32 +3248,11 @@ public final class NorthboundSession {
     }
 
     public static String fnv1a64Hex(String input) {
-        long hash = 0xcbf29ce484222325L;
-        byte[] bytes = (input != null ? input : "").getBytes(StandardCharsets.UTF_8);
-        for (byte b : bytes) {
-            hash ^= (b & 0xffL);
-            hash *= 0x100000001b3L;
-        }
-        return String.format(Locale.US, "%016x", hash);
+        return NorthboundFrames.fnv1a64Hex(input);
     }
 
     public static String computeBlockHash(String blockName, Map<String, Object> values) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            String canonical = blockName + ":" + MiniJson.stringify(values);
-            byte[] digest = md.digest(canonical.getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder(16);
-            for (int i = 0; i < 8; i++) {
-                sb.append(String.format(Locale.US, "%02x", digest[i] & 0xFF));
-            }
-            return sb.toString();
-        } catch (Exception e) {
-            return Integer.toHexString(MiniJson.stringify(values).hashCode());
-        }
-    }
-
-    private static double round2(double v) {
-        return Math.round(v * 100.0) / 100.0;
+        return NorthboundFrames.computeBlockHash(blockName, values);
     }
 
     /**
@@ -3691,8 +3355,8 @@ public final class NorthboundSession {
 
             session.sendHello();
 
-            long deadline = System.currentTimeMillis() + 3000;
-            while (!session.isHelloAckReceived() && System.currentTimeMillis() < deadline) {
+            long deadlineNs = System.nanoTime() + 3000L * 1_000_000L;
+            while (!session.isHelloAckReceived() && (System.nanoTime() - deadlineNs) < 0L) {
                 Thread.sleep(30);
             }
             if (!session.isHelloAckReceived()) {
@@ -3715,8 +3379,8 @@ public final class NorthboundSession {
                 session.sendWake("你好小瑞", 3.15, "kws");
             }
 
-            long holdUntil = System.currentTimeMillis() + holdAliveMs;
-            while (System.currentTimeMillis() < holdUntil && !socket.isClosed()) {
+            long holdUntilNs = System.nanoTime() + Math.max(0L, holdAliveMs) * 1_000_000L;
+            while ((System.nanoTime() - holdUntilNs) < 0L && !socket.isClosed()) {
                 session.sendAudioChunkAndPresence(pcmChunk, -55.0);
                 Thread.sleep(150);
             }

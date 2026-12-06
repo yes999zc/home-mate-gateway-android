@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.protocol;
 
 import java.util.ArrayList;
@@ -46,16 +48,16 @@ public final class PlaybackStreamDriver {
         void onAudioError(String stage, String message);
     }
 
-    /** Clock & sleep abstraction (production uses wall clock + {@code Thread.sleep}). */
+    /** Monotonic clock & sleep abstraction (production uses {@code System.nanoTime()} + {@code Thread.sleep}). */
     public interface Clock {
-        long currentTimeMillis();
+        long monotonicMs();
         void sleep(long millis) throws InterruptedException;
     }
 
     public static final Clock SYSTEM_CLOCK = new Clock() {
         @Override
-        public long currentTimeMillis() {
-            return System.currentTimeMillis();
+        public long monotonicMs() {
+            return System.nanoTime() / 1_000_000L;
         }
 
         @Override
@@ -161,10 +163,17 @@ public final class PlaybackStreamDriver {
     public static RunResult runWriterLoop(
             final StreamState state,
             final WriterCallbacks callbacks) {
+        return runWriterLoop(state, callbacks, SYSTEM_CLOCK);
+    }
+
+    static RunResult runWriterLoop(
+            final StreamState state,
+            final WriterCallbacks callbacks,
+            final Clock clock) {
         return runWriterLoop(
                 state,
                 callbacks,
-                SYSTEM_CLOCK,
+                clock != null ? clock : SYSTEM_CLOCK,
                 DEFAULT_MEDIA_PLAY_POLL_MS,
                 DEFAULT_VOICE_PLAY_POLL_MS,
                 DEFAULT_BUFFER_POLL_MS,
@@ -196,9 +205,11 @@ public final class PlaybackStreamDriver {
                 : 0;
         final ArrayList<byte[]> prebuffer = state.isMedia ? new ArrayList<byte[]>(16) : null;
         long prebufferedBytes = 0L;
-        long firstPrebufferChunkWallMs = 0L;
+        boolean hasFirstPrebufferChunk = false;
+        long firstPrebufferChunkMonoMs = 0L;
         boolean rebuffering = false;
-        long rebufferStartWallMs = 0L;
+        boolean hasRebufferStart = false;
+        long rebufferStartMonoMs = 0L;
         long rebufferedBytes = 0L;
         final WriteLoopContext writeState = new WriteLoopContext();
         try {
@@ -210,8 +221,8 @@ public final class PlaybackStreamDriver {
                 if (chunk == null) {
                     boolean eosNow = state.eosReceived && state.chunkQueue.isEmpty();
                     if (!trackStarted) {
-                        long elapsedMs = (firstPrebufferChunkWallMs > 0L)
-                                ? (clock.currentTimeMillis() - firstPrebufferChunkWallMs)
+                        long elapsedMs = hasFirstPrebufferChunk
+                                ? (clock.monotonicMs() - firstPrebufferChunkMonoMs)
                                 : 0L;
                         if (MediaPlaybackBufferPolicy.shouldFlushMediaPrebuffer(
                                 prebufferedBytes, mediaPrebufferTargetBytes, eosNow, elapsedMs, state.lowLatencyLan)) {
@@ -221,6 +232,8 @@ public final class PlaybackStreamDriver {
                                     break;
                                 }
                                 trackStarted = true;
+                                hasFirstPrebufferChunk = false;
+                                firstPrebufferChunkMonoMs = 0L;
                                 prebufferedBytes = 0L;
                                 if (state.cancelled) {
                                     break;
@@ -237,8 +250,8 @@ public final class PlaybackStreamDriver {
                         continue;
                     }
                     if (rebuffering) {
-                        long elapsedMs = (rebufferStartWallMs > 0L)
-                                ? (clock.currentTimeMillis() - rebufferStartWallMs)
+                        long elapsedMs = hasRebufferStart
+                                ? (clock.monotonicMs() - rebufferStartMonoMs)
                                 : 0L;
                         if (MediaPlaybackBufferPolicy.shouldFlushMediaRebuffer(
                                 rebufferedBytes, mediaRebufferTargetBytes, eosNow, elapsedMs, state.lowLatencyLan)) {
@@ -248,7 +261,8 @@ public final class PlaybackStreamDriver {
                                     break;
                                 }
                                 rebuffering = false;
-                                rebufferStartWallMs = 0L;
+                                hasRebufferStart = false;
+                                rebufferStartMonoMs = 0L;
                                 rebufferedBytes = 0L;
                                 if (state.cancelled) {
                                     break;
@@ -287,7 +301,8 @@ public final class PlaybackStreamDriver {
                         }
                         if (enterRebuffer) {
                             rebuffering = true;
-                            rebufferStartWallMs = 0L;
+                            hasRebufferStart = false;
+                            rebufferStartMonoMs = 0L;
                             rebufferedBytes = 0L;
                             prebuffer.clear();
                         }
@@ -301,6 +316,8 @@ public final class PlaybackStreamDriver {
                             break;
                         }
                         trackStarted = true;
+                        hasFirstPrebufferChunk = false;
+                        firstPrebufferChunkMonoMs = 0L;
                         prebufferedBytes = 0L;
                         if (state.cancelled) {
                             break;
@@ -311,7 +328,8 @@ public final class PlaybackStreamDriver {
                             break;
                         }
                         rebuffering = false;
-                        rebufferStartWallMs = 0L;
+                        hasRebufferStart = false;
+                        rebufferStartMonoMs = 0L;
                         rebufferedBytes = 0L;
                         if (state.cancelled) {
                             break;
@@ -324,12 +342,13 @@ public final class PlaybackStreamDriver {
                     break;
                 }
                 if (!trackStarted) {
-                    if (firstPrebufferChunkWallMs == 0L) {
-                        firstPrebufferChunkWallMs = clock.currentTimeMillis();
+                    if (!hasFirstPrebufferChunk) {
+                        hasFirstPrebufferChunk = true;
+                        firstPrebufferChunkMonoMs = clock.monotonicMs();
                     }
                     prebuffer.add(chunk);
                     prebufferedBytes += chunk.length;
-                    long elapsedMs = clock.currentTimeMillis() - firstPrebufferChunkWallMs;
+                    long elapsedMs = clock.monotonicMs() - firstPrebufferChunkMonoMs;
                     if (MediaPlaybackBufferPolicy.shouldFlushMediaPrebuffer(
                             prebufferedBytes, mediaPrebufferTargetBytes, state.eosReceived, elapsedMs, state.lowLatencyLan)) {
                         if (!startMediaTrackAndFlushPrebuffer(
@@ -337,6 +356,8 @@ public final class PlaybackStreamDriver {
                             break;
                         }
                         trackStarted = true;
+                        hasFirstPrebufferChunk = false;
+                        firstPrebufferChunkMonoMs = 0L;
                         prebufferedBytes = 0L;
                         if (state.cancelled) {
                             break;
@@ -345,12 +366,13 @@ public final class PlaybackStreamDriver {
                     continue;
                 }
                 if (rebuffering) {
-                    if (rebufferStartWallMs == 0L) {
-                        rebufferStartWallMs = clock.currentTimeMillis();
+                    if (!hasRebufferStart) {
+                        hasRebufferStart = true;
+                        rebufferStartMonoMs = clock.monotonicMs();
                     }
                     prebuffer.add(chunk);
                     rebufferedBytes += chunk.length;
-                    long elapsedMs = clock.currentTimeMillis() - rebufferStartWallMs;
+                    long elapsedMs = clock.monotonicMs() - rebufferStartMonoMs;
                     if (MediaPlaybackBufferPolicy.shouldFlushMediaRebuffer(
                             rebufferedBytes, mediaRebufferTargetBytes, state.eosReceived, elapsedMs, state.lowLatencyLan)) {
                         if (!startMediaTrackAndFlushPrebuffer(
@@ -358,7 +380,8 @@ public final class PlaybackStreamDriver {
                             break;
                         }
                         rebuffering = false;
-                        rebufferStartWallMs = 0L;
+                        hasRebufferStart = false;
+                        rebufferStartMonoMs = 0L;
                         rebufferedBytes = 0L;
                         if (state.cancelled) {
                             break;
@@ -396,11 +419,12 @@ public final class PlaybackStreamDriver {
 
                 long remainingFrames = Math.max(0L, totalFrames - headFrames);
                 long remainingMs = (remainingFrames * 1000L) / Math.max(1, state.sampleRate);
-                long deadline = clock.currentTimeMillis() + Math.min(15_000L, Math.max(150L, remainingMs + 350L));
+                long drainTimeoutMs = Math.min(15_000L, Math.max(150L, remainingMs + 350L));
+                long drainStartMs = clock.monotonicMs();
                 long lastHead = headFrames;
-                long lastAdvanceMs = clock.currentTimeMillis();
+                long lastAdvanceMs = drainStartMs;
 
-                while (!state.cancelled && clock.currentTimeMillis() < deadline) {
+                while (!state.cancelled && (clock.monotonicMs() - drainStartMs) < drainTimeoutMs) {
                     long curHead;
                     synchronized (state.trackLock) {
                         if (state.released) {
@@ -415,11 +439,11 @@ public final class PlaybackStreamDriver {
                     if (totalFrames > 0 && curHead >= totalFrames) {
                         break;
                     }
-                    long now = clock.currentTimeMillis();
+                    long now = clock.monotonicMs();
                     if (curHead > lastHead) {
                         lastHead = curHead;
                         lastAdvanceMs = now;
-                    } else if (now - lastAdvanceMs > drainStallMs) {
+                    } else if ((now - lastAdvanceMs) > drainStallMs) {
                         break; // HAL head stalled after drain
                     }
                     clock.sleep(drainPollMs);
@@ -559,9 +583,10 @@ public final class PlaybackStreamDriver {
             final Clock clock,
             final long writeStallMs,
             final long zeroWriteSleepMs) throws InterruptedException {
-        callbacks.onBeforeWriteChunk(chunk, clock.currentTimeMillis());
+        callbacks.onBeforeWriteChunk(chunk, clock.monotonicMs());
 
         int offset = 0;
+        boolean hasZeroWriteStart = false;
         long zeroWriteStartMs = 0L;
         while (offset < chunk.length && !state.cancelled) {
             int written;
@@ -582,6 +607,7 @@ public final class PlaybackStreamDriver {
                 }
             }
             if (written > 0) {
+                hasZeroWriteStart = false;
                 zeroWriteStartMs = 0L;
                 int writeStart = offset;
                 offset += written;
@@ -589,15 +615,16 @@ public final class PlaybackStreamDriver {
                 if (queuedMsSnapshot >= 0) {
                     state.lastQueuedTrackMs = queuedMsSnapshot;
                 }
-                long writeNowMs = clock.currentTimeMillis();
+                long writeNowMs = clock.monotonicMs();
                 callbacks.onPcmWritten(chunk, writeStart, written, writeNowMs);
                 if (!writeState.firstChunkSent) {
                     writeState.firstChunkSent = true;
                     callbacks.onFirstChunkWritten();
                 }
             } else if (written == 0) {
-                long nowZeroMs = clock.currentTimeMillis();
-                if (zeroWriteStartMs == 0L) {
+                long nowZeroMs = clock.monotonicMs();
+                if (!hasZeroWriteStart) {
+                    hasZeroWriteStart = true;
                     zeroWriteStartMs = nowZeroMs;
                 } else if ((nowZeroMs - zeroWriteStartMs) >= writeStallMs) {
                     callbacks.onAudioError("playback_write",

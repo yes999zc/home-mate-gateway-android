@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package com.k2fsa.sherpa.onnx;
 
 public final class KeywordSpotterResult {

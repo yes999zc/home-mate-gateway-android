@@ -31,6 +31,7 @@ javac --release 11 \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/ReleaseUpdater.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/DeviceRoutingPolicy.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/LocalProvisioningPolicy.java" \
+  "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/NorthboundFrames.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/NorthboundSession.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/KeywordClassPolicy.java" \
   "$ROOT_DIR/app/src/main/java/homes/mymate/gateway/protocol/KeywordHitHandler.java" \

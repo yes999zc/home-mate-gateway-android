@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.device.r1;
 
 import android.bluetooth.BluetoothAdapter;
@@ -41,12 +43,29 @@ public final class R1ExternalMediaController {
     private Context appContext;
     private StatusListener statusListener;
     private boolean receiverRegistered = false;
+    private final Object carrierGraceLock = new Object();
     private volatile boolean internalVisualizerCarrierActive = false;
-    private volatile long visualizerCarrierGraceUntilMs = 0L;
+    private boolean visualizerCarrierGraceActive = false;
+    private long visualizerCarrierGraceUntilNs = 0L;
+
+    private static long monotonicMs() {
+        return System.nanoTime() / 1_000_000L;
+    }
 
     private boolean isIgnoringCarrierEchoEvents() {
-        return internalVisualizerCarrierActive
-                || System.currentTimeMillis() < visualizerCarrierGraceUntilMs;
+        if (internalVisualizerCarrierActive) {
+            return true;
+        }
+        synchronized (carrierGraceLock) {
+            if (!visualizerCarrierGraceActive) {
+                return false;
+            }
+            if ((visualizerCarrierGraceUntilNs - System.nanoTime()) > 0L) {
+                return true;
+            }
+            visualizerCarrierGraceActive = false;
+            return false;
+        }
     }
 
     /**
@@ -105,12 +124,12 @@ public final class R1ExternalMediaController {
     private final Runnable rearmStandbyTask = new Runnable() {
         @Override
         public void run() {
-            long now = System.currentTimeMillis();
+            long now = monotonicMs();
             synchronized (state) {
                 if (internalVisualizerCarrierActive || !state.shouldRearmNow(now)) {
                     return;
                 }
-                state.lastArmAttemptMs = now;
+                state.markArmAttempt(now);
             }
             boolean ok = bus.sendMessage(
                     R1LightingMath.DOMAIN_BLUETOOTH_EXTERNAL,
@@ -320,7 +339,7 @@ public final class R1ExternalMediaController {
                 notifyStatusChanged();
                 return true;
             }
-            state.lastArmAttemptMs = System.currentTimeMillis();
+            state.markArmAttempt(monotonicMs());
         }
         boolean ok = bus.sendMessage(
                 R1LightingMath.DOMAIN_BLUETOOTH_EXTERNAL,
@@ -376,16 +395,22 @@ public final class R1ExternalMediaController {
     public void setInternalVisualizerCarrierActive(boolean active) {
         this.internalVisualizerCarrierActive = active;
         if (active) {
-            this.visualizerCarrierGraceUntilMs = 0L;
+            synchronized (carrierGraceLock) {
+                this.visualizerCarrierGraceActive = false;
+                this.visualizerCarrierGraceUntilNs = 0L;
+            }
             handler.removeCallbacks(rearmStandbyTask);
         } else {
             // Suppress late NetPlayer4 stop/state IPC events for 1.5s after stopping the silent carrier.
-            this.visualizerCarrierGraceUntilMs = System.currentTimeMillis() + 1_500L;
+            synchronized (carrierGraceLock) {
+                this.visualizerCarrierGraceUntilNs = System.nanoTime() + 1_500_000_000L;
+                this.visualizerCarrierGraceActive = true;
+            }
             synchronized (state) {
                 state.receiverActive = false;
                 state.discoveryActive = false;
                 state.externalPlayerPlaying = false;
-                state.lastArmAttemptMs = 0L;
+                state.clearArmAttempt();
             }
             // Home Mate music ended; if Bluetooth standby toggle is ON, re-arm BT/DLNA/AirPlay cleanly.
             scheduleStandbyRearmIfNeeded();

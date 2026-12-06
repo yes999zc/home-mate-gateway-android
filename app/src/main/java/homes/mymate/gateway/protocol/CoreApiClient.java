@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.protocol;
 
 import java.io.BufferedReader;
@@ -1221,11 +1223,11 @@ public final class CoreApiClient {
             }
 
             List<RoomNodeSummary> results = new ArrayList<RoomNodeSummary>(targets.size());
-            long deadlineMs = System.currentTimeMillis() + budgetMs;
+            long deadlineNs = System.nanoTime() + Math.max(0L, budgetMs) * 1_000_000L;
             for (int i = 0; i < targets.size(); i++) {
                 RoomTarget target = targets.get(i);
                 java.util.concurrent.Future<RoomNodeSummary> f = futures.get(i);
-                long remainingMs = Math.max(1L, deadlineMs - System.currentTimeMillis());
+                long remainingMs = Math.max(1L, (deadlineNs - System.nanoTime()) / 1_000_000L);
                 try {
                     RoomNodeSummary s = f.get(remainingMs, java.util.concurrent.TimeUnit.MILLISECONDS);
                     if (s != null) {

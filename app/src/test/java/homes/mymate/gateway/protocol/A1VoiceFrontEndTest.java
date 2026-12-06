@@ -1094,10 +1094,22 @@ public final class A1VoiceFrontEndTest {
     // ------------------------------------------------------------------
     // 9. KwsDeploy.intents + class on the keyword fact
     // ------------------------------------------------------------------
+    @SuppressWarnings("unchecked")
     private static void testKwsDeployIntentsAndKeywordClassOnFact() throws Exception {
         MockTransport tx = new MockTransport();
         NorthboundSession session = new NorthboundSession(
                 "android-class-1", "R1", "2.6.0", tx, new NorthboundSession.BaseListener());
+        assertTrue(NorthboundFrames.getDeviceCapabilities().contains("kws_intents"),
+                "NorthboundFrames.getDeviceCapabilities must include kws_intents");
+        assertTrue(NorthboundSession.getDeviceCapabilities().contains("kws_intents"),
+                "NorthboundSession.getDeviceCapabilities must include kws_intents");
+        session.sendHello();
+        Map<String, Object> hello = tx.findLastByType("hello");
+        Map<String, Object> dev = (Map<String, Object>) MiniJson.getArray(hello, "devices").get(0);
+        List<Object> helloCaps = MiniJson.getArray(dev, "capabilities");
+        assertTrue(helloCaps.contains("kws_intents"),
+                "sendHello devices[0].capabilities must advertise kws_intents");
+        tx.sentFrames.clear();
         assertTrue(session.getKwsIntents().isEmpty(), "no intents before any deploy");
 
         session.handleIncomingLine("{\"type\":\"kws_deploy\",\"device\":\"android-class-1\","

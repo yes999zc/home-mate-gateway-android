@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.protocol;
 
 import com.k2fsa.sherpa.onnx.FeatureConfig;
@@ -726,7 +728,7 @@ public final class LocalKwsEngine {
     }
 
     public void feedPcmBlock(byte[] pcm16leBytes) {
-        feedPcmBlock(pcm16leBytes, System.currentTimeMillis(), false);
+        feedPcmBlock(pcm16leBytes, System.nanoTime() / 1_000_000L, false);
     }
 
     public void feedPcmBlock(byte[] pcm16leBytes, long capturedWallMs, boolean quiet) {
@@ -1021,7 +1023,7 @@ public final class LocalKwsEngine {
         int attempt = 0;
 
         while (running && !Thread.currentThread().isInterrupted()) {
-            long startedMs = System.currentTimeMillis();
+            long startedMonoNs = nonZeroNanoTime();
             try {
                 if (listener != null) {
                     listener.onKwsStateChanged("starting", "spawning hm-kws sidecar...");
@@ -1075,7 +1077,7 @@ public final class LocalKwsEngine {
             if (!running) {
                 break;
             }
-            if (System.currentTimeMillis() - startedMs > 60000L) {
+            if ((nonZeroNanoTime() - startedMonoNs) > 60_000_000_000L) {
                 attempt = 0;
             }
             long sleepMs = backoffMs[Math.min(attempt, backoffMs.length - 1)];

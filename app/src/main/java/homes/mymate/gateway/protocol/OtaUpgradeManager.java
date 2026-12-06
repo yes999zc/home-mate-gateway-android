@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.protocol;
 
 import java.io.File;
@@ -123,6 +125,7 @@ public final class OtaUpgradeManager {
     private final long startupResolveWindowMs;
     private final ExecutorService worker;
     private final AtomicBoolean inFlight = new AtomicBoolean(false);
+    private final AtomicBoolean startupResolving = new AtomicBoolean(false);
     /**
      * Cancel-on-destroy flag (audit note N3): set by {@link #cancel()} from
      * {@code GatewayService.onDestroy} and checked at every stage boundary, between download
@@ -262,6 +265,7 @@ public final class OtaUpgradeManager {
      * file is touched.
      */
     public void onServiceStarted() {
+        startupResolving.set(true);
         worker.submit(new Runnable() {
             @Override
             public void run() {
@@ -269,6 +273,8 @@ public final class OtaUpgradeManager {
                     runStartupResolution();
                 } catch (Throwable t) {
                     log("ota startup resolution crashed: " + t.getClass().getSimpleName());
+                } finally {
+                    startupResolving.set(false);
                 }
             }
         });
@@ -624,20 +630,20 @@ public final class OtaUpgradeManager {
         if (outBegin >= 0) {
             pmOut = output.substring(outBegin + "OUT_BEGIN".length()).trim();
         }
-        boolean success = "0".equals(rc) || pmOut.contains("Success");
         boolean failureKnown = (rc != null && !rc.isEmpty() && !"0".equals(rc))
                 || pmOut.contains("Failure");
+        boolean success = "0".equals(rc) && pmOut.contains("Success") && !failureKnown;
         if (!success && !failureKnown) {
             return null;
         }
-        if (success) {
-            return new InstallResult(true, "success");
+        if (failureKnown) {
+            String reason = extractPmFailureReason(pmOut);
+            if (reason == null && rc != null && !rc.isEmpty()) {
+                reason = "rc_" + rc;
+            }
+            return new InstallResult(false, reason != null ? reason : "unknown");
         }
-        String reason = extractPmFailureReason(pmOut);
-        if (reason == null && rc != null && !rc.isEmpty()) {
-            reason = "rc_" + rc;
-        }
-        return new InstallResult(false, reason != null ? reason : "unknown");
+        return new InstallResult(true, "success");
     }
 
     /** Extracts and shell-sanitizes the lowercased reason inside pm's {@code Failure [...]} marker. */
@@ -707,13 +713,77 @@ public final class OtaUpgradeManager {
         return versionCode >= 0 && versionCode <= 0xFFFFFFFFL;
     }
 
-    /** Runtime in-flight flag OR a marker left by a previous process. */
+    /**
+     * Runtime in-flight flag, active startup resolution, or a non-stale marker left by a
+     * previous process. When a marker has exceeded {@code installWindowMs} while not in flight,
+     * probes {@code pm.rc}/{@code pm.out} and {@code /proc/[0-9]*&#47;cmdline} to self-heal stale
+     * markers left by a killed {@code pm} process without clearing anything if ADB is unreachable
+     * or {@code pm} is still alive.
+     */
     private boolean isBusy() {
-        if (inFlight.get()) {
+        if (inFlight.get() || startupResolving.get()) {
             return true;
         }
-        return OtaStorage.readMarker(downloadRoot) != null
-                || OtaStorage.readMarker(fallbackRoot) != null;
+        boolean clearedStale = false;
+        File[] roots = new File[] { downloadRoot, fallbackRoot };
+        for (File root : roots) {
+            if (root == null) {
+                continue;
+            }
+            Map<String, Object> marker = OtaStorage.readMarker(root);
+            if (marker == null) {
+                continue;
+            }
+            long dispatchedAtMs = MiniJson.getLong(marker, "dispatched_at_ms", 0L);
+            long nowMs = System.currentTimeMillis();
+            boolean windowElapsed = dispatchedAtMs <= 0L
+                    || nowMs < dispatchedAtMs
+                    || (nowMs - dispatchedAtMs) >= installWindowMs;
+            if (!windowElapsed) {
+                return true;
+            }
+            if (shell == null) {
+                return true;
+            }
+            String resultDirPath = MiniJson.getString(marker, "result_dir",
+                    OtaStorage.STAGE_ROOT_PATH);
+            File resultDir = new File(resultDirPath);
+            InstallResult concluded = pollInstallResult(resultDir);
+            if (concluded != null) {
+                OtaStorage.deleteMarker(root);
+                clearedStale = true;
+                log("cleared concluded stale ota.inflight marker in " + root.getAbsolutePath()
+                        + " (success=" + concluded.success + ", reason=" + concluded.reason + ")");
+                continue;
+            }
+            try {
+                String cmdlines = shell.runShell(PM_ACTIVE_PROBE_COMMAND);
+                if (cmdlines != null && cmdlines.contains("com.android.commands.pm.Pm")) {
+                    return true;
+                }
+                InstallResult postProbe = pollInstallResult(resultDir);
+                if (postProbe != null) {
+                    OtaStorage.deleteMarker(root);
+                    clearedStale = true;
+                    log("cleared newly concluded stale ota.inflight marker in "
+                            + root.getAbsolutePath() + " (success=" + postProbe.success
+                            + ", reason=" + postProbe.reason + ")");
+                } else {
+                    OtaStorage.deleteMarker(root);
+                    clearedStale = true;
+                    log("self-healed dead-pm stale ota.inflight marker in "
+                            + root.getAbsolutePath());
+                }
+            } catch (IOException io) {
+                log("adb probe failed while checking stale ota.inflight marker ("
+                        + io.getMessage() + "); preserving busy state");
+                return true;
+            }
+        }
+        if (clearedStale) {
+            sweepAll();
+        }
+        return false;
     }
 
     /** Mandated full sweep: both roots, apk/part/meta/pm.out/pm.rc/marker + shell-owned stage. */

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.protocol;
 
 import java.io.File;
@@ -142,6 +144,32 @@ public final class OtaDownloader {
                 deleteQuietly(metaFile);
             }
         }
+        if (resumeFrom > 0 && resumeTotal > 0 && resumeFrom >= resumeTotal) {
+            if (resumeFrom == resumeTotal) {
+                try {
+                    String partSha = sha256Hex(partFile);
+                    if (partSha.equalsIgnoreCase(expectedSha)) {
+                        if (!partFile.renameTo(apkFile)) {
+                            throw new FailureException(REASON_DOWNLOAD_FAILED, "rename failed");
+                        }
+                        OtaStorage.makeWorldReadable(apkFile);
+                        deleteQuietly(metaFile);
+                        if (progress != null) {
+                            progress.onProgress(100);
+                        }
+                        return new DownloadResult(apkFile, resumeFrom, partSha);
+                    }
+                } catch (FailureException fe) {
+                    throw fe;
+                } catch (IOException ignored) {
+                    // Fall through to delete stale partial and restart cleanly.
+                }
+            }
+            deleteQuietly(partFile);
+            deleteQuietly(metaFile);
+            resumeFrom = 0;
+            resumeTotal = -1;
+        }
 
         HttpURLConnection conn = null;
         try {
@@ -153,6 +181,22 @@ public final class OtaDownloader {
                 conn.setRequestProperty("Range", "bytes=" + resumeFrom + "-");
             }
             int code = conn.getResponseCode();
+            if (resumeFrom > 0 && code == 416) {
+                // Range Not Satisfiable (e.g. .part reached or exceeded remote length): delete
+                // stale partial + sidecar and perform a single clean GET without Range.
+                conn.disconnect();
+                conn = null;
+                deleteQuietly(partFile);
+                deleteQuietly(metaFile);
+                resumeFrom = 0;
+                resumeTotal = -1;
+
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(READ_TIMEOUT_MS);
+                conn.setInstanceFollowRedirects(true);
+                code = conn.getResponseCode();
+            }
             if (code < 200 || code >= 300) {
                 throw new FailureException(REASON_DOWNLOAD_FAILED, "http_" + code);
             }

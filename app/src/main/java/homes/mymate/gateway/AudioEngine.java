@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway;
 
 import android.content.Context;
@@ -132,7 +134,12 @@ public final class AudioEngine {
     // Dedicated KWS-only PBFDAF echo suppressor active during BOTH voice (TTS) and media (music)
     // playback so mid-playback wake/retreat barge-in works cleanly without altering raw uplink PCM.
     private final SoftwareAecFilter kwsPlaybackAec = new SoftwareAecFilter();
-    private volatile long lastPlaybackWriteWallMs = 0L;
+    private volatile boolean hasPlaybackWrite = false;
+    private volatile long lastPlaybackWriteMonoMs = 0L;
+
+    private static long monotonicMs() {
+        return System.nanoTime() / 1_000_000L;
+    }
 
     private volatile boolean running = false;
     private volatile boolean stopRequested = false;
@@ -496,7 +503,7 @@ public final class AudioEngine {
                         byte[] block = new byte[BLOCK_BYTES];
                         System.arraycopy(readBuffer, 0, block, 0, BLOCK_BYTES);
 
-                        long captureNowMs = System.currentTimeMillis();
+                        long captureNowMs = monotonicMs();
                         if (softwareAecEnabled) {
                             block = softwareAec.processCaptureBlock(block, captureNowMs);
                         }
@@ -505,11 +512,12 @@ public final class AudioEngine {
                             applyPcmGainInPlace(block, uplinkGain);
                         }
 
-                        long lastPlayWrite = lastPlaybackWriteWallMs;
+                        boolean hasPlayWrite = hasPlaybackWrite;
+                        long lastPlayWrite = lastPlaybackWriteMonoMs;
                         boolean kwsAecNeeded = !softwareAecEnabled
                                 && (hasActiveMediaPlayback()
                                     || hasActiveVoicePlayback()
-                                    || (lastPlayWrite > 0L && (captureNowMs - lastPlayWrite) <= 400L));
+                                    || (hasPlayWrite && (captureNowMs - lastPlayWrite) <= 400L));
                         byte[] kwsBlock = kwsAecNeeded
                                 ? kwsPlaybackAec.processCaptureBlock(block, captureNowMs)
                                 : block;
@@ -828,13 +836,15 @@ public final class AudioEngine {
 
     private void runStreamWriterLoop(final StreamSession session) {
         final PlaybackStreamDriver.StreamState st = session.state;
+        final boolean[] hasRefFeed = new boolean[]{false};
         final long[] lastRefFeedMs = new long[]{0L};
         PlaybackStreamDriver.RunResult result = null;
         try {
             result = PlaybackStreamDriver.runWriterLoop(st, new PlaybackStreamDriver.WriterCallbacks() {
                 @Override
                 public void onBeforeWriteChunk(byte[] chunk, long nowMs) {
-                    if (nowMs - lastRefFeedMs[0] >= 28L) {
+                    if (!hasRefFeed[0] || (nowMs - lastRefFeedMs[0]) >= 28L) {
+                        hasRefFeed[0] = true;
                         lastRefFeedMs[0] = nowMs;
                         EnergyListener el = energyListener;
                         if (el != null) {
@@ -853,7 +863,8 @@ public final class AudioEngine {
 
                 @Override
                 public void onPcmWritten(byte[] chunk, int writeStart, int written, long writeNowMs) {
-                    lastPlaybackWriteWallMs = writeNowMs;
+                    lastPlaybackWriteMonoMs = writeNowMs;
+                    hasPlaybackWrite = true;
                     int aecChannel = st.isMedia
                             ? SoftwareAecFilter.CHANNEL_MEDIA
                             : SoftwareAecFilter.CHANNEL_VOICE;
@@ -929,7 +940,7 @@ public final class AudioEngine {
         StreamSession session = activeStreams.remove(taskId);
         if (session == null) {
             pruneExpiredTombstones();
-            cancelledTaskIds.put(taskId, Long.valueOf(System.currentTimeMillis()));
+            cancelledTaskIds.put(taskId, Long.valueOf(monotonicMs()));
             return new NorthboundSession.StopPlaybackResult(false, 0L, 0L, "hw_delay");
         }
 
@@ -1104,11 +1115,11 @@ public final class AudioEngine {
     }
 
     private void pruneExpiredTombstones() {
-        long cutoff = System.currentTimeMillis() - CANCEL_TOMBSTONE_TTL_MS;
+        long nowMs = monotonicMs();
         Iterator<Map.Entry<String, Long>> it = cancelledTaskIds.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<String, Long> e = it.next();
-            if (e.getValue() == null || e.getValue().longValue() < cutoff) {
+            if (e.getValue() == null || (nowMs - e.getValue().longValue()) >= CANCEL_TOMBSTONE_TTL_MS) {
                 it.remove();
             }
         }

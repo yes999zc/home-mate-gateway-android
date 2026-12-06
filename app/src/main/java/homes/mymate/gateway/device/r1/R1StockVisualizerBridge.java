@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway.device.r1;
 
 import android.util.Log;
@@ -53,7 +55,8 @@ public final class R1StockVisualizerBridge {
     private volatile boolean serverRunning = false;
     private volatile boolean carrierActive = false;
     private volatile boolean visualizerConfirmed = false;
-    private volatile long carrierStartMs = 0L;
+    private volatile boolean hasCarrierStart = false;
+    private volatile long carrierStartMonoMs = 0L;
 
     public R1StockVisualizerBridge(R1MsgCenterBus bus) {
         this.bus = bus;
@@ -67,8 +70,12 @@ public final class R1StockVisualizerBridge {
         return carrierActive && visualizerConfirmed;
     }
 
+    public boolean hasCarrierStart() {
+        return hasCarrierStart;
+    }
+
     public long getCarrierStartMs() {
-        return carrierStartMs;
+        return carrierStartMonoMs;
     }
 
     /** Called by {@link R1LightController} when EchoService opens/closes light 519 on DOMAIN_LIGHT. */
@@ -97,7 +104,8 @@ public final class R1StockVisualizerBridge {
             }
             carrierActive = true;
             visualizerConfirmed = false;
-            carrierStartMs = System.currentTimeMillis();
+            carrierStartMonoMs = System.nanoTime() / 1_000_000L;
+            hasCarrierStart = true;
         }
 
         // Configure stock PlayerVisualizer for smooth continuous HSB drift + normalized FFT brightness.
@@ -140,6 +148,7 @@ public final class R1StockVisualizerBridge {
             wasActive = carrierActive;
             carrierActive = false;
             visualizerConfirmed = false;
+            hasCarrierStart = false;
         }
         if (wasActive) {
             bus.sendMessage(R1LightingMath.DOMAIN_PLAYER, R1LightingMath.PLAYER_CMD_STOP, -1);

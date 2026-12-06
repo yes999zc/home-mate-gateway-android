@@ -58,7 +58,8 @@ public final class NorthboundSessionTest {
         testV239SpeakingToListeningFlushesRecentPrerollMonotonically();
         testV2316CrossCoreKwsDriftInvalidatesStaleConfigStateAndReconciles();
         testV2320DuplexEchoGateAndAudioChunkWireField();
-        System.out.println("PASS: All 15 NorthboundSessionTest suites passed.");
+        testUplinkGraceIgnoresWallClockJumpAndNegativeMonoNanos();
+        System.out.println("PASS: All 16 NorthboundSessionTest suites passed.");
     }
 
     private static void testMiniJsonRoundTrip() {
@@ -1341,6 +1342,65 @@ public final class NorthboundSessionTest {
         Map<String, Object> fTrue = transport.findLastByType("audio_chunk");
         assertNotNull(fTrue, "audio_chunk with echo_gated=true");
         assertEquals(Boolean.TRUE, fTrue.get("echo_gated"));
+    }
+
+    private static void testUplinkGraceIgnoresWallClockJumpAndNegativeMonoNanos() throws Exception {
+        final long[] fakeWallMs = new long[]{1_796_000_000_000L};
+        final long[] fakeMonoNs = new long[]{-20_000_000_000L};
+        MockTransport tx = new MockTransport();
+        NorthboundSession session = new NorthboundSession(
+                "android-uplink-mono", "R1", NorthboundSession.GATEWAY_VERSION, "boot-uplink-mono",
+                tx, new NorthboundSession.BaseListener());
+        session.setClockForTest(new NorthboundSession.SessionClock() {
+            @Override public long wallTimeMs() { return fakeWallMs[0]; }
+            @Override public long monotonicNanos() { return fakeMonoNs[0]; }
+        });
+        session.setLocalOfflineKwsReady(true);
+        session.handleIncomingLine("{\"type\":\"mic_session\",\"device\":\"android-uplink-mono\",\"action\":\"start\",\"mode\":\"continuous\"}");
+        session.handleIncomingLine("{\"type\":\"assistant_state\",\"state\":\"idle\"}");
+        assertTrue(!session.isUplinkAudioOpen(false, fakeWallMs[0]),
+                "idle state starts with uplink closed");
+
+        // 1. Open 4000ms transcript confirm grace under negative monotonicNanos()
+        session.openTranscriptConfirmWindow(4_000L);
+        assertTrue(session.isUplinkAudioOpen(false, fakeWallMs[0]),
+                "uplink grace must be open immediately under negative monotonicNanos");
+
+        // 2. Jump wallTimeMs +8 years forward while monotonic advances +1s -> MUST stay open!
+        long eightYearsMs = 8L * 365L * 86_400L * 1000L;
+        fakeWallMs[0] += eightYearsMs;
+        fakeMonoNs[0] += 1_000L * 1_000_000L;
+        assertTrue(session.isUplinkAudioOpen(false, fakeWallMs[0]),
+                "uplink grace MUST survive +8y forward wall-clock jump");
+
+        // 3. Jump wallTimeMs -16 years backward (back to ~2018) while monotonic advances +1s -> MUST stay open!
+        fakeWallMs[0] -= 2L * eightYearsMs;
+        fakeMonoNs[0] += 1_000L * 1_000_000L;
+        assertTrue(session.isUplinkAudioOpen(false, fakeWallMs[0]),
+                "uplink grace MUST survive backward wall-clock jump to 2018");
+
+        // 4. Advance monotonic past 4000ms total (+2001ms) -> MUST close!
+        fakeMonoNs[0] += 2_001L * 1_000_000L;
+        assertTrue(!session.isUplinkAudioOpen(false, fakeWallMs[0]),
+                "uplink grace must expire strictly by monotonicNanos()");
+
+        // 5. listening -> idle tail grace (1500ms) also ignores wall-clock jumps
+        session.handleIncomingLine("{\"type\":\"assistant_state\",\"state\":\"listening\"}");
+        session.handleIncomingLine("{\"type\":\"assistant_state\",\"state\":\"idle\"}");
+        fakeWallMs[0] += eightYearsMs;
+        fakeMonoNs[0] += 1_000L * 1_000_000L;
+        assertTrue(session.isUplinkAudioOpen(false, fakeWallMs[0]),
+                "idle tail grace must stay open across wall-clock jump at +1000ms");
+        fakeMonoNs[0] += 501L * 1_000_000L;
+        assertTrue(!session.isUplinkAudioOpen(false, fakeWallMs[0]),
+                "idle tail grace must close after +1501ms monotonic");
+
+        // 6. closeUplinkGateImmediately closes active grace immediately
+        session.openTranscriptConfirmWindow(5_000L);
+        assertTrue(session.isUplinkAudioOpen(false, fakeWallMs[0]), "confirm window open");
+        session.closeUplinkGateImmediately();
+        assertTrue(!session.isUplinkAudioOpen(false, fakeWallMs[0]),
+                "closeUplinkGateImmediately must close grace immediately");
     }
 
     private static byte[] makeSinePcm(int samples, double freqHz, int amplitude) {

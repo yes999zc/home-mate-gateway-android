@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package homes.mymate.gateway;
 
 import android.content.Context;
@@ -109,7 +111,8 @@ public final class ParticleOrbView extends View {
     // Touch physics
     private float shockwaveProgress = 1.0f;
     private boolean touching = false;
-    private long touchDownMs = 0L;
+    private boolean hasTouchDown = false;
+    private long touchDownMonoMs = 0L;
     private float chargePull = 0f;
 
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
@@ -331,13 +334,15 @@ public final class ParticleOrbView extends View {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             touching = true;
-            touchDownMs = System.currentTimeMillis();
+            touchDownMonoMs = System.nanoTime() / 1_000_000L;
+            hasTouchDown = true;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             }
         } else if (action == MotionEvent.ACTION_UP) {
-            long heldMs = System.currentTimeMillis() - touchDownMs;
+            long heldMs = hasTouchDown ? ((System.nanoTime() / 1_000_000L) - touchDownMonoMs) : 0L;
             touching = false;
+            hasTouchDown = false;
             if (heldMs < 350L) {
                 triggerShockwave();
             } else {
@@ -346,6 +351,7 @@ public final class ParticleOrbView extends View {
             }
         } else if (action == MotionEvent.ACTION_CANCEL) {
             touching = false;
+            hasTouchDown = false;
         }
         return super.onTouchEvent(event);
     }
@@ -424,7 +430,8 @@ public final class ParticleOrbView extends View {
             shockwaveProgress = Math.min(1.0f, shockwaveProgress + dt / 0.55f);
         }
 
-        float targetPull = (touching && (System.currentTimeMillis() - touchDownMs) > 280L) ? 1.0f : 0.0f;
+        float targetPull = (touching && hasTouchDown
+                && ((System.nanoTime() / 1_000_000L) - touchDownMonoMs) > 280L) ? 1.0f : 0.0f;
         chargePull += (targetPull - chargePull) * Math.min(1f, dt * 8.0f);
 
         // Apple Light / Dark adaptive spherical palettes (zero invisible white-on-white in Light Mode!)
