@@ -549,8 +549,8 @@ public final class LocalVadEngine {
     }
 
     private void releaseSafely(Scorer s) {
-        long deadline = System.currentTimeMillis() + 500L;
-        while (inCall.get() > 0 && System.currentTimeMillis() < deadline) {
+        long deadlineNs = System.nanoTime() + 500_000_000L;
+        while (inCall.get() > 0 && (System.nanoTime() - deadlineNs) < 0L) {
             try {
                 Thread.sleep(5L);
             } catch (InterruptedException e) {

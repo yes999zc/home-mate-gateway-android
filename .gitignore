@@ -5,6 +5,7 @@ local.properties
 *.apk
 *.aab
 *.dex
+!tools/firstinstall/hm-dl.dex
 *.class
 *.keystore
 *.jks
@@ -16,5 +17,3 @@ local.properties
 .DS_Store
 __pycache__/
 *.pyc
-
-!tools/firstinstall/hm-dl.dex

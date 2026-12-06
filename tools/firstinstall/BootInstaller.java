@@ -212,11 +212,11 @@ public final class BootInstaller {
                     runShellSilent(new String[] {"am", "start", "-n", PKG_CORE + "/.CoreMainActivity"});
                 }
 
-                // Poll ps for gateway and (if installed) libhmcore.so up to 25 seconds.
+                // Poll ps for gateway and (if installed) libhmcore.so up to 25 seconds (monotonic).
                 postPhase("verify", "Verifying installed versions and running processes");
-                long deadline = System.currentTimeMillis() + 25000L;
+                long deadlineNs = System.nanoTime() + 25_000_000_000L;
                 boolean refiredCore = false;
-                while (System.currentTimeMillis() < deadline) {
+                while ((System.nanoTime() - deadlineNs) < 0L) {
                     String psOut = runExec(new String[] {"ps"}).output;
                     if (!gatewayRunning) {
                         gatewayRunning = containsProcessLine(psOut, PKG_GATEWAY, null);
@@ -228,7 +228,7 @@ public final class BootInstaller {
                         break;
                     }
                     if (coreInstalled && !coreRunning && !refiredCore
-                            && (deadline - System.currentTimeMillis()) < 12000L) {
+                            && (deadlineNs - System.nanoTime()) < 12_000_000_000L) {
                         runShellSilent(new String[] {"am", "start", "-n", PKG_CORE + "/.CoreMainActivity"});
                         refiredCore = true;
                     }
@@ -292,7 +292,7 @@ public final class BootInstaller {
         }
 
         long downloaded = 0L;
-        long lastReport = 0L;
+        long lastReportNs = System.nanoTime() - (PROGRESS_INTERVAL_MS * 1_000_000L);
         IOException lastError = null;
 
         for (int attempt = 1; attempt <= MAX_DOWNLOAD_RETRIES; attempt++) {
@@ -332,9 +332,9 @@ public final class BootInstaller {
                     }
                     fileOut.write(buf, 0, n);
                     downloaded += n;
-                    long now = System.currentTimeMillis();
-                    if (now - lastReport >= PROGRESS_INTERVAL_MS) {
-                        lastReport = now;
+                    long nowNs = System.nanoTime();
+                    if ((nowNs - lastReportNs) >= PROGRESS_INTERVAL_MS * 1_000_000L) {
+                        lastReportNs = nowNs;
                         postDownloadProgress(key, downloaded, totalBytes, attempt);
                     }
                 }

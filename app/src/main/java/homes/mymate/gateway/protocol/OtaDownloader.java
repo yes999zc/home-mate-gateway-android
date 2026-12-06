@@ -166,26 +166,38 @@ public final class OtaDownloader {
             boolean headerTotalReliable = false;
             if (resumeFrom > 0 && code == HttpURLConnection.HTTP_PARTIAL) {
                 RangeInfo range = parseContentRange(conn.getHeaderField("Content-Range"));
-                if (range == null || range.start != resumeFrom) {
-                    // Server did not honor the requested offset: restart clean.
-                    resumeFrom = 0;
-                    resumeTotal = -1;
-                    headerTotalReliable = true;
-                    deleteQuietly(partFile);
-                    deleteQuietly(metaFile);
-                } else {
+                boolean rangeMismatch = (range == null || range.start != resumeFrom);
+                if (!rangeMismatch) {
                     resumed206 = true;
                     total = range.total;
                     if (total >= 0) {
                         headerTotalReliable = true;
                         if (resumeTotal > 0 && total != resumeTotal) {
-                            // Different resource than the one we started: restart clean.
-                            resumeFrom = 0;
-                            total = -1;
-                            resumed206 = false;
-                            deleteQuietly(partFile);
-                            deleteQuietly(metaFile);
+                            rangeMismatch = true;
                         }
+                    }
+                }
+                if (rangeMismatch) {
+                    // Server answered 206 with an unexpected offset or different resource size:
+                    // do NOT stream the partial 206 body into offset 0 — close and re-issue a
+                    // clean full GET without Range.
+                    conn.disconnect();
+                    conn = null;
+                    resumeFrom = 0;
+                    resumeTotal = -1;
+                    resumed206 = false;
+                    total = -1;
+                    headerTotalReliable = true;
+                    deleteQuietly(partFile);
+                    deleteQuietly(metaFile);
+
+                    conn = (HttpURLConnection) new URL(url).openConnection();
+                    conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                    conn.setReadTimeout(READ_TIMEOUT_MS);
+                    conn.setInstanceFollowRedirects(true);
+                    code = conn.getResponseCode();
+                    if (code != HttpURLConnection.HTTP_OK) {
+                        throw new FailureException(REASON_DOWNLOAD_FAILED, "http_" + code);
                     }
                 }
             } else if (resumeFrom > 0) {

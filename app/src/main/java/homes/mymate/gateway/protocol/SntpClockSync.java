@@ -40,6 +40,8 @@ public final class SntpClockSync {
 
     public static final int DEFAULT_TIMEOUT_MS = 2_000;
     public static final long DEFAULT_SYNC_INTERVAL_MS = 45L * 60L * 1000L; // 45 minutes
+    public static final long INITIAL_RETRY_BACKOFF_MS = 15_000L; // 15 seconds on initial failure
+    public static final long MAX_RETRY_BACKOFF_MS = 5L * 60L * 1000L; // 5 minutes backoff ceiling
     public static final long MAX_ACCEPTABLE_RTT_MS = 500L;
 
     public static final List<String> DEFAULT_SERVERS = Collections.unmodifiableList(Arrays.asList(
@@ -183,23 +185,54 @@ public final class SntpClockSync {
     }
 
     private void runSyncLoop() {
+        int consecutiveFailures = 0;
         while (running && !Thread.currentThread().isInterrupted()) {
+            boolean ok = false;
             try {
-                syncOnce();
+                ok = syncOnce();
             } catch (Throwable t) {
                 emitLog("sync loop error: " + t.getClass().getSimpleName());
             }
+            if (ok) {
+                consecutiveFailures = 0;
+            } else {
+                consecutiveFailures = Math.min(consecutiveFailures + 1, 16);
+            }
+            long waitMs = nextWaitMs(ok, hasValidSync, consecutiveFailures, syncIntervalMs);
             synchronized (lifecycleLock) {
                 if (!running) {
                     break;
                 }
                 try {
-                    lifecycleLock.wait(syncIntervalMs);
+                    lifecycleLock.wait(waitMs);
                 } catch (InterruptedException ignored) {
                     break;
                 }
             }
         }
+    }
+
+    /**
+     * Computes the sleep duration before the next SNTP round: full {@code syncIntervalMs} after a
+     * successful sync, or short exponential backoff (15s -> 30s -> 60s -> 120s -> 240s -> 300s)
+     * when initial sync fails so a cold-boot offline unit catches up quickly once Wi-Fi comes up.
+     */
+    static long nextWaitMs(
+            boolean lastOk,
+            boolean hasValidSync,
+            int consecutiveFailures,
+            long syncIntervalMs) {
+        long interval = Math.max(1L, syncIntervalMs);
+        if (lastOk) {
+            return interval;
+        }
+        int exp = Math.max(0, Math.min(consecutiveFailures - 1, 10));
+        long backoff = INITIAL_RETRY_BACKOFF_MS << exp;
+        if (backoff <= 0L) {
+            backoff = MAX_RETRY_BACKOFF_MS;
+        }
+        long cap = hasValidSync ? interval : Math.min(MAX_RETRY_BACKOFF_MS, interval);
+        return Math.min(backoff, cap);
     }
 
     /**

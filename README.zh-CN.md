@@ -9,7 +9,7 @@
     <a href="https://harness.fan">官方网站 (harness.fan)</a>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/Release-v2.6.0_(R1语音前端_%2B_网关VAD)-E5A952?style=flat-square" alt="Release v2.6.0" />
+    <img src="https://img.shields.io/badge/Release-v2.6.1_(R1语音前端_%2B_网关VAD)-E5A952?style=flat-square" alt="Release v2.6.1" />
     <img src="https://img.shields.io/badge/Android-5.0_(API_21)_~_16-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 5-16" />
     <img src="https://img.shields.io/badge/Protocol-Northbound_v2-2563EB?style=flat-square" alt="Northbound v2" />
     <img src="https://img.shields.io/badge/离线唤醒-Sherpa--ONNX_JNI-1f6b45?style=flat-square" alt="离线唤醒" />
@@ -38,10 +38,10 @@
 
 | 仓库 | 最新版本 | 定位 | 关系 |
 | :--- | :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.6.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.0) | 核心边缘大脑（`hm-core` + Vue 3 控制台 + 家庭主脑编排） | **必需前置条件**：需先在 NAS / Docker / 电脑或音箱上运行至少一台 `hm-core` |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.6.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.1) | 核心边缘大脑（`hm-core` + Vue 3 控制台 + 家庭主脑编排） | **必需前置条件**：需先在 NAS / Docker / 电脑或音箱上运行至少一台 `hm-core` |
 | **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.3.0`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.0) | Linux 统一硬件语音网关（Echo Dot 2 + 小米 LX06 256MB / 128MB） | 家庭硬件音箱节点，可在 Android「全屋」页统一发现与控播 |
 | **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | ESP-IDF 6.1 一仓三板 ESP32-S3 网关（CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏） | 同屋 ESP32-S3 桌面屏与语音终端（WakeNet9、全双工 S2S、`DisplayImage`） |
-| **`yes999zc/home-mate-gateway-android`** *（本仓）* | [`v2.6.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.0) | Android 通用自适应零依赖 APK（内置**小瑞像素桌宠**、**斐讯 R1 `device/r1/` 自适应支持**与**网关侧 Silero VAD**） | 通过局域网或 Tailscale 接入 `hm-core`，兼具远场语音终端 + 全屋中控 |
+| **`yes999zc/home-mate-gateway-android`** *（本仓）* | [`v2.6.1`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.1) | Android 通用自适应零依赖 APK（内置**小瑞像素桌宠**、**斐讯 R1 `device/r1/` 自适应支持**与**网关侧 Silero VAD**） | 通过局域网或 Tailscale 接入 `hm-core`，兼具远场语音终端 + 全屋中控 |
 
 ### 斐讯 R1 智能音箱原生自适应支持（`v2.5.1`）
 - 直接集成于通用 APK 内置独立隔离模块 `device/r1/`（普通手机/平板零开销自动跳过，不新增仓库）。
@@ -49,7 +49,7 @@
 - 复用原厂 `msgcenter` 氛围灯与音乐律动灯效、原厂 DSP 音效与 5 段哈曼 EQ 预设、顶键快捷操作，以及原厂 `EchoService` **蓝牙 A2DP Sink + DLNA + AirPlay** 无线投送与语音焦点协同。
 - 告别 `scrcpy`，一键命令行自动化配机：`tools/provision_r1.py` — 详见 **[斐讯 R1 零拆机接入指南](docs/phicomm-r1-guide.zh-CN.md)** / **[English Guide](docs/phicomm-r1-guide.md)**。
 
-### R1 语音前端与网关侧 Silero VAD（`v2.6.0`）
+### R1 语音前端与网关侧 Silero VAD（`v2.6.1`）
 - **按类分派的关键词处理（v0.33）**：Core 下发的直达指令词（暂停播放/继续播放/下一首/停止播放）仅作为带类别标注的关键词事实转发，**不打开唤醒窗口**——不进入 `listening`、不暂停外部播放、不冲刷预滚缓冲；真正的唤醒词保持经典路径（无意图映射的旧版 Core 保持乐观唤醒，2.5 秒无应答自动回退）。
 - **退下自我听闻守卫**：双否决退下规则（近端占优 + 实测锁定 的消除器信任）先裁决本地退出；被否决的退下不再冲刷，而是携带真实 `self_heard` 判定与 `PlaybackOverlap` 描述符（`play_id` + 同采集时钟区间）上报，让 Core 的 `self_heard_retreat_overlap` 否决首次在本链路可达。
 - **块对齐网关 VAD（`gateway_vad`）**：固定校验的 Silero 模型（使用前先验 sha256）为每个 80 ms 上行块在上行门控**之前**标记各自独立的 `vad_speech` 判定，冲刷的预滚块绝不继承更新的判决。默认 `triggered` 模式仅在语音回合打开时推理（待机 CPU 零增加）；`reduced` / `continuous` 位于 `gateway_vad_mode` 开关之后，并配有 >60 ms 看门狗；v2.6.0 起还可在配机时直接翻转：`tools/provision_r1.py --gateway-vad on|off --gateway-vad-mode triggered|reduced|continuous`（应用状态回读核验）。
@@ -103,11 +103,11 @@
 
 | 版本 | 体积 | 内置原生组件 | 适用设备 / 推荐场景 |
 | :--- | :--- | :--- | :--- |
-| **[`full-arm64`（`v2.6.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.0/HomeMate-Gateway-v2.6.0-full-arm64.apk)** | **~15 MB** | 64 位 `arm64-v8a/libsherpa-onnx-jni.so` + 离线 KWS 模型 + **小瑞像素桌宠** | **现代 64 位安卓手机 / 平板首选**——支持免提离线语音唤醒与小瑞桌宠，体积比通用包小 8 MB |
-| **[`universal`（`hm.apk`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.0/HomeMate-Gateway-v2.6.0-universal.apk)** | **~23 MB** | 同时含 **64 位 `arm64-v8a` + 32 位 `armeabi-v7a`** 原生库 + 离线 KWS 模型 + **小瑞像素桌宠** | **32 位 86 墙面屏、老旧安卓平板、斐讯 R1，或不确定设备架构时闭眼选它** |
-| **[`slim`（`v2.6.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.0/HomeMate-Gateway-v2.6.0-slim.apk)** | **~365 KB** | 纯 Java/DEX（不含本地离线唤醒引擎、模型与桌宠素材） | **极轻量纯控制端**——支持全屋切控、文字对话、点击按钮语音与设置，适合存储极紧或不需要随时喊唤醒词的设备 |
+| **[`full-arm64`（`v2.6.1`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.1/HomeMate-Gateway-v2.6.1-full-arm64.apk)** | **~15 MB** | 64 位 `arm64-v8a/libsherpa-onnx-jni.so` + 离线 KWS 模型 + **小瑞像素桌宠** | **现代 64 位安卓手机 / 平板首选**——支持免提离线语音唤醒与小瑞桌宠，体积比通用包小 8 MB |
+| **[`universal`（`hm.apk`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.1/HomeMate-Gateway-v2.6.1-universal.apk)** | **~23 MB** | 同时含 **64 位 `arm64-v8a` + 32 位 `armeabi-v7a`** 原生库 + 离线 KWS 模型 + **小瑞像素桌宠** | **32 位 86 墙面屏、老旧安卓平板、斐讯 R1，或不确定设备架构时闭眼选它** |
+| **[`slim`（`v2.6.1`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.1/HomeMate-Gateway-v2.6.1-slim.apk)** | **~365 KB** | 纯 Java/DEX（不含本地离线唤醒引擎、模型与桌宠素材） | **极轻量纯控制端**——支持全屋切控、文字对话、点击按钮语音与设置，适合存储极紧或不需要随时喊唤醒词的设备 |
 
-校验文件：[`SHA256SUMS.txt`（`v2.6.0`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.0/SHA256SUMS.txt)。
+校验文件：[`SHA256SUMS.txt`（`v2.6.1`）](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.1/SHA256SUMS.txt)。
 
 ---
 
@@ -147,7 +147,7 @@
 
 ### 提示词 C（斐讯 R1 专享）：1 秒 ADB 纯 HTTP 极速装机与 Web-OTA 维护
 ```text
-请帮我将 Home Mate Android 网关 v2.6.0（https://github.com/yes999zc/home-mate-gateway-android）部署到我的斐讯 R1 音箱（192.168.1.60，原厂固件未 Root，已开启 ADB over Wi-Fi）：
+请帮我将 Home Mate Android 网关 v2.6.1（https://github.com/yes999zc/home-mate-gateway-android）部署到我的斐讯 R1 音箱（192.168.1.60，原厂固件未 Root，已开启 ADB over Wi-Fi）：
 
 1. 下载或构建 `universal` 版 APK（含 32 位 `armeabi-v7a` 与离线唤醒模型）并核验 `SHA256SUMS.txt`；严禁对 R1 原厂单线程 `adbd` 执行前台 `adb install -r` 或大包 `adb push`。
 2. 使用新版「1 秒 ADB + 纯 HTTP BootInstaller」一键装机：`python3 tools/provision_r1.py --ip 192.168.1.60 --device-id r1-study --core-host <NAS_IP 或 127.0.0.1> --room "书房" --apk <universal_apk>`（或引导我双击 `tools/install_r1_macos.command` / `tools/install_r1_windows.bat` 向导；若走单机独立模式一并传入 `--core-apk`）。

@@ -472,6 +472,22 @@ public final class SntpClockSyncTest {
                 "future detectedMonoNs must clamp ageMs to 0");
     }
 
+    private static void testInitialSyncFailureBackoffAndReset() {
+        long interval = SntpClockSync.DEFAULT_SYNC_INTERVAL_MS;
+        // Initial failures (hasValidSync=false) use short exponential backoff: 15s, 30s, 60s, 120s, 240s, 300s cap.
+        check(SntpClockSync.nextWaitMs(false, false, 1, interval) == 15_000L, "1st fail -> 15s");
+        check(SntpClockSync.nextWaitMs(false, false, 2, interval) == 30_000L, "2nd fail -> 30s");
+        check(SntpClockSync.nextWaitMs(false, false, 3, interval) == 60_000L, "3rd fail -> 60s");
+        check(SntpClockSync.nextWaitMs(false, false, 4, interval) == 120_000L, "4th fail -> 120s");
+        check(SntpClockSync.nextWaitMs(false, false, 5, interval) == 240_000L, "5th fail -> 240s");
+        check(SntpClockSync.nextWaitMs(false, false, 6, interval) == 300_000L, "6th fail -> 300s cap");
+        check(SntpClockSync.nextWaitMs(false, false, 12, interval) == 300_000L, "high fail stays capped at 300s");
+        // Success resets wait back to full syncIntervalMs.
+        check(SntpClockSync.nextWaitMs(true, true, 0, interval) == interval, "success -> full interval");
+        // Custom short interval clamps backoff cleanly.
+        check(SntpClockSync.nextWaitMs(false, false, 1, 5_000L) == 5_000L, "short interval clamps backoff");
+    }
+
     public static void main(String[] args) throws Exception {
         testNtpTimestampRoundTrip();
         testBuildClientRequestPacket();
@@ -480,6 +496,7 @@ public final class SntpClockSyncTest {
         testLocalUdpFakeNtpServerAndFallback();
         testMonotonicTimeAnchorSurvivesWallClockJumps();
         testSameHostLoopbackTracksBootNtpJumpAndIgnoresStaleTimeSet();
+        testInitialSyncFailureBackoffAndReset();
         System.out.println("PASS: SntpClockSyncTest (" + passed + " checks passed)");
     }
 }

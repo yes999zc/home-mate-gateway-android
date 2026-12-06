@@ -76,28 +76,28 @@ javac --release 11 \
 
 RUN_CP="$TEST_CLASSES:$PROD_CLASSES"
 
-echo "[4/18] Running NorthboundSessionTest..."
+echo "[4/19] Running NorthboundSessionTest..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.NorthboundSessionTest
 
-echo "[5/18] Running A1VoiceFrontEndTest (per-class keywords, retreat guard, gateway VAD + capability fingerprint, duplex single-writer, audio_eq receipts, provisioned id)..."
+echo "[5/19] Running A1VoiceFrontEndTest (per-class keywords, retreat guard, gateway VAD + capability fingerprint, duplex single-writer, audio_eq receipts, provisioned id)..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.A1VoiceFrontEndTest
 
-echo "[6/18] Running SoftwareAecFilterTest..."
+echo "[6/19] Running SoftwareAecFilterTest..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.SoftwareAecFilterTest
 
-echo "[7/18] Running CoreApiClientTest..."
+echo "[7/19] Running CoreApiClientTest..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.CoreApiClientTest
 
-echo "[8/18] Running Phase3UnitTest..."
+echo "[8/19] Running Phase3UnitTest..."
 java -cp "$RUN_CP" homes.mymate.gateway.Phase3UnitTest
 
-echo "[9/18] Running V2OverhaulTest..."
+echo "[9/19] Running V2OverhaulTest..."
 java -cp "$RUN_CP" homes.mymate.gateway.V2OverhaulTest
 
-echo "[10/18] Running FinalAuditRemediationTest (P1-1, P1-2, P1-3, P1-5, P2-1, P2)..."
+echo "[10/19] Running FinalAuditRemediationTest (P1-1, P1-2, P1-3, P1-5, P2-1, P2)..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.FinalAuditRemediationTest
 
-echo "[11/18] Running V2312ScanAndMediaBufferTest (LAN scan parity + media prebuffer policy)..."
+echo "[11/19] Running V2312ScanAndMediaBufferTest (LAN scan parity + media prebuffer policy)..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.V2312ScanAndMediaBufferTest
 
 echo "[12/19] Running OtaSelfInstallTest (OTA self-install: SHA-256 + resume, loopback adb codec, state machine, sweeps, wire contract)..."
@@ -109,10 +109,10 @@ java -cp "$RUN_CP" homes.mymate.gateway.protocol.SntpClockSyncTest
 echo "[14/19] Running PetCoreUnitTest (Pet Pack Spec v1, arbitrator, gesture state machine & config persistence)..."
 java -cp "$RUN_CP" homes.mymate.gateway.pet.PetCoreUnitTest
 
-echo "[14/18] Running SecurityAndFunctionalAuditTest (H-1..H-3, M-1, M-2, M-5, M-6)..."
+echo "[15/19] Running SecurityAndFunctionalAuditTest (H-1..H-3, M-1, M-2, M-5, M-6)..."
 java -cp "$RUN_CP" homes.mymate.gateway.protocol.SecurityAndFunctionalAuditTest
 
-echo "[15/18] Running R1Phase012UnitTest + provision_r1.py room-sync, gateway_vad read-back, P1-4 device-id fallback & 401 self-tests..."
+echo "[16/19] Running R1Phase012UnitTest + provision_r1.py room-sync, gateway_vad read-back, P1-4 device-id fallback & 401 self-tests..."
 java -cp "$RUN_CP" homes.mymate.gateway.device.r1.R1Phase012UnitTest
 python3 - "$ROOT_DIR" <<'PY'
 import http.server, importlib.util, json, os, sys, threading
@@ -250,10 +250,10 @@ finally:
     srv.shutdown()
 PY
 
-echo "[16/18] Running aec_erle.py synthetic-echo self-test (20 dB known cancellation)..."
+echo "[17/19] Running aec_erle.py synthetic-echo self-test (20 dB known cancellation)..."
 python3 -I "$ROOT_DIR/tools/aec_erle.py" --self-test > /dev/null
 
-echo "[17/18] Running P0-1 build_apk.sh --release signing guard self-check..."
+echo "[18/19] Running P0-1 build_apk.sh --release signing guard self-check..."
 SIGN_TMP="$(mktemp -d)"
 trap 'rm -rf "$SIGN_TMP"' EXIT
 touch "$SIGN_TMP/prod.keystore"
@@ -326,6 +326,6 @@ env -u HM_ANDROID_KEYSTORE -u HM_ANDROID_KEY_ALIAS -u HM_ANDROID_KEYSTORE_PASS -
 
 echo "PASS: P0-1 build_apk.sh signing guard self-check passed."
 
-echo "[18/18] Running the standalone provision_r1.py suite (audit follow-up wiring)..."
+echo "[19/19] Running the standalone provision_r1.py suite (audit follow-up wiring)..."
 python3 -I "$ROOT_DIR/tools/test_provision_r1.py"
-echo "PASS: provision_r1 standalone suite (48 checks) passed."
+echo "PASS: provision_r1 standalone suite passed."

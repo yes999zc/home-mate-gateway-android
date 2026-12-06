@@ -49,7 +49,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class OtaUpgradeManager {
 
     public static final long DEFAULT_POLL_INTERVAL_MS = 3000L;
-    public static final long DEFAULT_INSTALL_POLL_WINDOW_MS = 240_000L;
+    /** Matches Core's 900s installing timeout with wide headroom over RK3229 ~300s pm install. */
+    public static final long DEFAULT_INSTALL_POLL_WINDOW_MS = 900_000L;
     public static final long DEFAULT_STARTUP_RESOLVE_WINDOW_MS = 20_000L;
     public static final int DEFAULT_ADB_RETRY_ATTEMPTS = 3;
     public static final long DEFAULT_ADB_RETRY_BACKOFF_MS = 1500L;
@@ -75,6 +76,13 @@ public final class OtaUpgradeManager {
     public static final String POLL_COMMAND_TEMPLATE =
             "echo RC=$(cat <resultdir>/pm.rc 2>/dev/null); echo OUT_BEGIN;"
                     + " cat <resultdir>/pm.out 2>/dev/null";
+
+    /**
+     * Pure mksh probe of {@code /proc/[0-9]*&#47;cmdline} (zero grep/tr dependency; stock Android
+     * 5.1 toolbox {@code ps} only prints {@code argv[0]} = {@code app_process} without class args).
+     */
+    public static final String PM_ACTIVE_PROBE_COMMAND =
+            "for f in /proc/[0-9]*/cmdline; do cat \"$f\" 2>/dev/null; echo; done";
 
     /** Progress + failure events ride the northbound session ({@code ota_progress}). */
     public interface EventSink {
@@ -455,6 +463,17 @@ public final class OtaUpgradeManager {
                 dispatched = true;
                 break;
             } catch (IOException io) {
+                // For mid-stream EOF / ambiguous failures (including on the final attempt!),
+                // check whether the detached pm already started or wrote pm.rc/pm.out before
+                // retrying or sweeping — sweeping an active pm would unlink its APK mid-install.
+                if (!cancelled && isRetryableAdbFailure(io) && !isPreConnectAdbFailure(io)
+                        && isPmAlreadyActiveOrDone(resultDir)) {
+                    log("ota adb dispatch returned " + io.getMessage()
+                            + " on attempt " + attempt
+                            + " but pm install is already active/finished; skipping duplicate dispatch");
+                    dispatched = true;
+                    break;
+                }
                 if (attempt < DEFAULT_ADB_RETRY_ATTEMPTS && !cancelled
                         && isRetryableAdbFailure(io)) {
                     log("ota adb dispatch attempt " + attempt + "/"
@@ -475,8 +494,8 @@ public final class OtaUpgradeManager {
             return;
         }
 
-        long deadline = System.currentTimeMillis() + installWindowMs;
-        while (System.currentTimeMillis() < deadline) {
+        long deadlineNs = System.nanoTime() + installWindowMs * 1_000_000L;
+        while ((System.nanoTime() - deadlineNs) < 0L) {
             if (cancelled) {
                 // Service destroyed mid-poll: stop quietly; the next service start resolves the
                 // marker via the normal startup resolution (N3).
@@ -504,10 +523,12 @@ public final class OtaUpgradeManager {
             }
             // Inconclusive (pm still running, or the poll transport hiccupped): keep polling.
         }
-        OtaStorage.deleteMarker(downloadRoot);
-        sweepAll();
-        log("ota install poll window elapsed without pm.rc for version_code=" + versionCode);
-        emit(STAGE_FAILED, null, REASON_INSTALL_TIMEOUT, versionCode);
+        // Do NOT delete the staged APK or inflight marker and do NOT emit STAGE_FAILED here:
+        // on slow RK3229 units pm install/dex2oat may still be running, so sweeping would delete
+        // the APK under pm and emitting failed would clobber Core's 900s late-completion recovery.
+        // The marker stays intact so startup resolution resolves or clears it on next start.
+        log("ota install poll window elapsed without pm.rc for version_code=" + versionCode
+                + "; preserving staged apk and inflight marker for late completion");
     }
 
     private void runStartupResolution() {
@@ -536,8 +557,8 @@ public final class OtaUpgradeManager {
         File resultDir = new File(resultDirPath);
         log("resolving ota.inflight marker from a previous process (version_code="
                 + vc + ")");
-        long deadline = System.currentTimeMillis() + startupResolveWindowMs;
-        while (System.currentTimeMillis() < deadline) {
+        long deadlineNs = System.nanoTime() + startupResolveWindowMs * 1_000_000L;
+        while ((System.nanoTime() - deadlineNs) < 0L) {
             if (cancelled) {
                 return;
             }
@@ -758,6 +779,37 @@ public final class OtaUpgradeManager {
                 || msg.startsWith("adb_stream_eof")
                 || msg.startsWith("adb_open_refused")
                 || msg.startsWith("adb_sync_closed_early");
+    }
+
+    /** True when the failure definitely occurred before adbd could spawn the shell command. */
+    static boolean isPreConnectAdbFailure(IOException io) {
+        if (io == null || io.getMessage() == null) {
+            return false;
+        }
+        String msg = io.getMessage();
+        return msg.startsWith("adb_unreachable:connection_refused")
+                || msg.startsWith("adb_unreachable:handshake_timeout")
+                || msg.startsWith("adb_open_refused");
+    }
+
+    /**
+     * Checks whether a detached {@code Pm install} already produced output or is currently
+     * running via {@code /proc/[0-9]*&#47;cmdline}, guarding against double-dispatch or
+     * premature sweep after an ambiguous ADB error on stock Android 5.1 toolbox.
+     */
+    private boolean isPmAlreadyActiveOrDone(File resultDir) {
+        if (pollInstallResult(resultDir) != null) {
+            return true;
+        }
+        try {
+            String cmdlines = shell.runShell(PM_ACTIVE_PROBE_COMMAND);
+            if (cmdlines != null && cmdlines.contains("com.android.commands.pm.Pm")) {
+                return true;
+            }
+        } catch (IOException ignored) {
+            // Fall through to normal retry path if probe itself fails.
+        }
+        return false;
     }
 
     /**

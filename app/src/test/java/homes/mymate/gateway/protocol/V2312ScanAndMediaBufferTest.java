@@ -1083,8 +1083,8 @@ public final class V2312ScanAndMediaBufferTest {
 
     private static void testGatewayVersion2315() {
         // Historical method name; the assertion tracks the CURRENT shipped gateway version.
-        assertEquals("2.6.0", NorthboundSession.GATEWAY_VERSION, "GATEWAY_VERSION must be 2.6.0");
-        assertTrue(NorthboundSession.GATEWAY_NAME.contains("2.6.0"), "GATEWAY_NAME must include 2.6.0");
+        assertEquals("2.6.1", NorthboundSession.GATEWAY_VERSION, "GATEWAY_VERSION must be 2.6.1");
+        assertTrue(NorthboundSession.GATEWAY_NAME.contains("2.6.1"), "GATEWAY_NAME must include 2.6.1");
     }
 
     private static void assertTrue(boolean cond, String msg) {

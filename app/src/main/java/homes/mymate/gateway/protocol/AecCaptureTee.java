@@ -39,6 +39,8 @@ public final class AecCaptureTee {
     public static final int SAMPLE_RATE = 16000;
     /** Hard cap: 30 s of evidence is plenty for median ERLE + convergence stats. */
     public static final long CAPTURE_MS = 30_000L;
+    /** Hard byte cap per stream (~32 s of 16 kHz mono 16-bit PCM = ~1 MiB) to prevent OOM. */
+    public static final int MAX_STREAM_BYTES = (int) ((CAPTURE_MS / 1000L + 2L) * SAMPLE_RATE * 2L);
     public static final String[] OUTPUT_FILES = {"mic_aec.wav", "ref.wav", "mic_raw.wav"};
 
     private final Object lock = new Object();
@@ -49,7 +51,8 @@ public final class AecCaptureTee {
     private AudioRecord rawRecord;
     private Thread rawThread;
     private long startedMs = 0L;
-    private long stopAtMs = 0L;
+    private long startedMonoNs = 0L;
+    private volatile long stopAtMonoNs = 0L;
     private volatile boolean running = false;
     private String rawInitError = "";
 
@@ -68,7 +71,7 @@ public final class AecCaptureTee {
 
     /** Hard cap self-enforcement; called from the capture loop (idempotent, non-blocking). */
     public void maybeAutoStop() {
-        if (running && System.currentTimeMillis() > stopAtMs) {
+        if (running && (System.nanoTime() - stopAtMonoNs) > 0L) {
             stop("capture_cap_reached");
         }
     }
@@ -82,12 +85,14 @@ public final class AecCaptureTee {
             outputDir.mkdirs();
         }
         synchronized (lock) {
-            long now = System.currentTimeMillis();
-            aecStream = new TeeStream();
-            refStream = new TeeStream();
-            rawStream = new TeeStream();
-            startedMs = now;
-            stopAtMs = now + CAPTURE_MS;
+            long nowWall = System.currentTimeMillis();
+            long nowMono = System.nanoTime();
+            aecStream = new TeeStream(MAX_STREAM_BYTES);
+            refStream = new TeeStream(MAX_STREAM_BYTES);
+            rawStream = new TeeStream(MAX_STREAM_BYTES);
+            startedMs = nowWall;
+            startedMonoNs = nowMono;
+            stopAtMonoNs = nowMono + CAPTURE_MS * 1_000_000L;
             rawInitError = "";
             running = true;
         }
@@ -120,22 +125,23 @@ public final class AecCaptureTee {
         }
         long capturedMs;
         String rawErr;
-        int aecBytes;
-        int refBytes;
-        int rawBytes;
+        byte[] aecPcm;
+        byte[] refPcm;
+        byte[] rawPcm;
         synchronized (lock) {
-            capturedMs = System.currentTimeMillis() - startedMs;
+            long elapsedNs = System.nanoTime() - startedMonoNs;
+            capturedMs = elapsedNs > 0L ? (elapsedNs / 1_000_000L) : 0L;
             rawErr = rawInitError;
-            aecBytes = aecStream != null ? aecStream.size() : 0;
-            refBytes = refStream != null ? refStream.size() : 0;
-            rawBytes = rawStream != null ? rawStream.size() : 0;
+            aecPcm = aecStream != null ? aecStream.snapshot() : new byte[0];
+            refPcm = refStream != null ? refStream.snapshot() : new byte[0];
+            rawPcm = rawStream != null ? rawStream.snapshot() : new byte[0];
         }
         try {
             if (outputDir != null) {
-                writeWav(new File(outputDir, "mic_aec.wav"), aecStream);
-                writeWav(new File(outputDir, "ref.wav"), refStream);
-                writeWav(new File(outputDir, "mic_raw.wav"), rawStream);
-                writeMeta(capturedMs, aecBytes, refBytes, rawBytes, rawErr, note);
+                writeWavBytes(new File(outputDir, "mic_aec.wav"), aecPcm);
+                writeWavBytes(new File(outputDir, "ref.wav"), refPcm);
+                writeWavBytes(new File(outputDir, "mic_raw.wav"), rawPcm);
+                writeMeta(capturedMs, aecPcm.length, refPcm.length, rawPcm.length, rawErr, note);
             }
         } catch (IOException ignored) {
         }
@@ -147,7 +153,7 @@ public final class AecCaptureTee {
             return;
         }
         synchronized (lock) {
-            if (nowMs > stopAtMs) {
+            if (!running || (System.nanoTime() - stopAtMonoNs) > 0L) {
                 return;
             }
             aecStream.append(pcm16le);
@@ -160,7 +166,7 @@ public final class AecCaptureTee {
             return;
         }
         synchronized (lock) {
-            if (nowMs > stopAtMs) {
+            if (!running || (System.nanoTime() - stopAtMonoNs) > 0L) {
                 return;
             }
             refStream.append(pcm16le);
@@ -204,12 +210,14 @@ public final class AecCaptureTee {
                             break;
                         }
                         int n = r.read(buf, 0, buf.length);
-                        long now = System.currentTimeMillis();
-                        if (now > stopAtMs) {
+                        if ((System.nanoTime() - stopAtMonoNs) > 0L) {
                             break;
                         }
                         if (n > 0) {
                             synchronized (lock) {
+                                if (!running) {
+                                    break;
+                                }
                                 rawStream.append(buf, n);
                             }
                         }
@@ -234,8 +242,8 @@ public final class AecCaptureTee {
         return rawInitError;
     }
 
-    private static void writeWav(File out, TeeStream stream) throws IOException {
-        byte[] pcm = stream != null ? stream.snapshot() : new byte[0];
+    private static void writeWavBytes(File out, byte[] pcmBytes) throws IOException {
+        byte[] pcm = pcmBytes != null ? pcmBytes : new byte[0];
         FileOutputStream fos = new FileOutputStream(out);
         try {
             int dataLen = pcm.length;
@@ -291,24 +299,33 @@ public final class AecCaptureTee {
         }
     }
 
-    /** Growable S16LE buffer with a hard ceiling at the capture cap. */
+    /** Growable S16LE buffer with a hard byte ceiling at the capture cap. */
     private static final class TeeStream {
+        private final int maxBytes;
         private byte[] data = new byte[65536];
         private int len = 0;
+
+        TeeStream(int maxBytes) {
+            this.maxBytes = Math.max(0, maxBytes);
+        }
 
         void append(byte[] src) {
             append(src, src.length);
         }
 
         void append(byte[] src, int n) {
-            if (len + n > data.length) {
-                int next = Math.max(data.length * 2, len + n);
+            if (n <= 0 || len >= maxBytes) {
+                return;
+            }
+            int toCopy = Math.min(n, maxBytes - len);
+            if (len + toCopy > data.length) {
+                int next = Math.min(maxBytes, Math.max(data.length * 2, len + toCopy));
                 byte[] grown = new byte[next];
                 System.arraycopy(data, 0, grown, 0, len);
                 data = grown;
             }
-            System.arraycopy(src, 0, data, len, n);
-            len += n;
+            System.arraycopy(src, 0, data, len, toCopy);
+            len += toCopy;
         }
 
         int size() {

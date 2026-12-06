@@ -141,20 +141,24 @@ def resolve_adb_path(override=None, environ=None):
     env = environ if environ is not None else os.environ
     tried = []
     candidates = []
+    is_win = os.name == "nt"
+    adb_names = ("adb.exe", "adb") if is_win else ("adb",)
     if override:
         candidates.append(os.path.expanduser(override))
-    from_path = shutil.which("adb", path=env.get("PATH") or "")
-    if from_path:
-        candidates.append(from_path)
+    for bin_name in adb_names:
+        from_path = shutil.which(bin_name, path=env.get("PATH") or "")
+        if from_path:
+            candidates.append(from_path)
     android_home = env.get("ANDROID_HOME") or env.get("ANDROID_SDK_ROOT") or ""
     if android_home:
-        candidates.append(os.path.join(os.path.expanduser(android_home), "platform-tools", "adb"))
+        for bin_name in adb_names:
+            candidates.append(os.path.join(os.path.expanduser(android_home), "platform-tools", bin_name))
     candidates.append(ADB_HOMEBREW_PATH)
     for path in candidates:
         expanded = os.path.abspath(os.path.expanduser(path))
         if expanded not in tried:
             tried.append(expanded)
-        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+        if os.path.isfile(expanded) and (is_win or os.access(expanded, os.X_OK)):
             return (expanded, tried)
     return (None, tried)
 
@@ -220,21 +224,33 @@ def adb_pm(serial, pm_args, check=True, timeout=120):
     return adb_shell(serial, cmd, check=check, timeout=timeout)
 
 
+def parse_arp_table_phicomm(arp_output):
+    """Parse ``arp -a`` output (macOS/Linux colon MACs and Windows hyphen MACs) for Phicomm OUIs."""
+    matches = []
+    if not arp_output:
+        return matches
+    for line in arp_output.splitlines():
+        m_ip = re.search(r"\(?(\d{1,3}(?:\.\d{1,3}){3})\)?", line)
+        m_mac = re.search(r"([0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2}){5})", line)
+        if not m_ip or not m_mac:
+            continue
+        octets = re.split(r"[:-]", m_mac.group(1))
+        if len(octets) != 6:
+            continue
+        mac_norm = ":".join(p.zfill(2).lower() for p in octets)
+        if any(mac_norm.startswith(pref) for pref in PHICOMM_MAC_PREFIXES):
+            matches.append((m_ip.group(1), mac_norm))
+    return matches
+
+
 def discover_r1_ips():
     """Scan local ARP table for Phicomm OUI prefixes with ADB port 5555 open."""
     candidates = []
     try:
         out = run_cmd(["arp", "-a"], check=False, timeout=10).stdout
-        for line in out.splitlines():
-            m_ip = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)", line)
-            m_mac = re.search(r"([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})", line)
-            if not m_ip or not m_mac:
-                continue
-            mac_norm = ":".join(p.zfill(2).lower() for p in m_mac.group(1).split(":"))
-            if any(mac_norm.startswith(pref) for pref in PHICOMM_MAC_PREFIXES):
-                ip = m_ip.group(1)
-                if _tcp_open(ip, 5555, timeout=1.0):
-                    candidates.append((ip, mac_norm))
+        for ip, mac_norm in parse_arp_table_phicomm(out):
+            if _tcp_open(ip, 5555, timeout=1.0):
+                candidates.append((ip, mac_norm))
     except Exception:
         pass
     return candidates
@@ -350,7 +366,7 @@ def parse_df_free_bytes(df_output, mount="/data"):
     - coreutils/GNU 6-column: header ``Filesystem 1K-blocks Used Available Use% Mounted on``;
       the DATA row ends with the mount path and free is the 3rd token from the end
       (bare integers, 1K blocks).
-    - Android 5.1 toolbox 5-column (verified verbatim on the R1 @ 192.168.9.21):
+    - Android 5.1 toolbox 5-column (verified verbatim on a Phicomm R1):
       header ``Filesystem Size Used Free Blksize``; the data row STARTS with the mount
       path and Free is the 4th token, usually suffixed (``988.0M  259.4M  728.7M  4096``).
       A bare Free token there is still read as KiB (toolbox's 1K base).
@@ -525,7 +541,7 @@ def parse_install_snapshot(text):
 def parse_ls_size_bytes(ls_output):
     """Pure: file size in bytes from toolbox `ls -l` long-format output, or None (fail-closed).
 
-    Tool layout (verified verbatim on the R1 @ 192.168.9.21, including the trailing \\r that
+    Tool layout (verified verbatim on a Phicomm R1, including the trailing \\r that
     adb shell on old devices appends): ``-rw-rw-rw- shell shell 5896 2026-12-05 11:37 hm-dl.dex``.
     A long-format line is perms, uid, gid, SIZE, date, time, name — the size is the 4th
     whitespace-separated field (index 3) of a line whose permission string starts with ``-``;
@@ -772,6 +788,36 @@ def _is_banned_lan_ip(ip_text):
     return False
 
 
+def parse_ifconfig_ipv4s(out):
+    """Extract IPv4 addresses of non-utun interfaces from POSIX ``ifconfig -a`` output."""
+    ips = []
+    if not out:
+        return ips
+    current_iface = ""
+    for line in out.splitlines():
+        iface_match = re.match(r"^([A-Za-z0-9_.-]+):\s", line)
+        if iface_match:
+            current_iface = iface_match.group(1)
+            continue
+        inet_match = re.search(r"\binet (?:addr:)?(\d+\.\d+\.\d+\.\d+)\b", line)
+        if inet_match and current_iface and not current_iface.startswith("utun"):
+            ips.append(inet_match.group(1))
+    return ips
+
+
+def parse_ipconfig_ipv4s(out):
+    """Extract IPv4 addresses from Windows ``ipconfig`` output (English & Chinese locales)."""
+    ips = []
+    if not out:
+        return ips
+    for line in out.splitlines():
+        if re.search(r"(?:IPv4|IP Address|IPv4\s*地址)", line, re.IGNORECASE):
+            m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", line)
+            if m:
+                ips.append(m.group(1))
+    return ips
+
+
 def list_local_ipv4s(target_ip=None):
     """Best-effort enumeration of this host's dialable local IPv4 addresses, in preference
     order. Injectable via ``pick_lan_ip(candidates=...)`` for tests.
@@ -779,7 +825,8 @@ def list_local_ipv4s(target_ip=None):
     1. UDP-connect routing probe toward the TARGET device (no packets are sent): the
        kernel picks the source address of the route that would reach it. Under Clash TUN
        this can be the fake address (198.18.0.1) — callers filter banned addresses.
-    2. `ifconfig -a` IPv4 addresses of non-utun interfaces (the real LAN NICs).
+    2. POSIX ``ifconfig -a`` (non-utun NICs) or Windows ``ipconfig`` IPv4 addresses.
+    3. ``socket.getaddrinfo(hostname, ...)`` fallback when neither CLI tool is available.
     De-duplicated; empty when nothing can be learned (offline sandbox).
     """
     result = []
@@ -794,17 +841,22 @@ def list_local_ipv4s(target_ip=None):
         pass
     finally:
         probe.close()
+    if os.name == "nt":
+        try:
+            out = run_cmd(["ipconfig"], check=False, timeout=10).stdout or ""
+            result.extend(parse_ipconfig_ipv4s(out))
+        except Exception:
+            pass
+    else:
+        try:
+            out = run_cmd(["ifconfig", "-a"], check=False, timeout=10).stdout or ""
+            result.extend(parse_ifconfig_ipv4s(out))
+        except Exception:
+            pass
     try:
-        out = run_cmd(["ifconfig", "-a"], check=False, timeout=10).stdout or ""
-        current_iface = ""
-        for line in out.splitlines():
-            iface_match = re.match(r"^([A-Za-z0-9_.-]+):\s", line)
-            if iface_match:
-                current_iface = iface_match.group(1)
-                continue
-            inet_match = re.search(r"\binet (\d+\.\d+\.\d+\.\d+)\b", line)
-            if inet_match and current_iface and not current_iface.startswith("utun"):
-                result.append(inet_match.group(1))
+        for fam, _, _, _, sockaddr in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if fam == socket.AF_INET and sockaddr and sockaddr[0]:
+                result.append(sockaddr[0])
     except Exception:
         pass
     seen = set()
@@ -1872,16 +1924,25 @@ def run_interactive_wizard():
             print(f"[WARN] 自动下载网关 APK 失败：{e}")
             gateway_apk = _clean_dragged_path(input("请拖入本地 HomeMate-Gateway universal APK 文件路径: "))
         if standalone:
+            local_core = find_default_core_apk()
             try:
                 core_apk = fetch_latest_github_release_apk(
                     GITHUB_REPO_CORE, CORE_APK_ASSET_RE, mirror_prefix=mirror
                 )
             except Exception as e:
-                print(f"[WARN] 自动下载独立 Core 伴侣 APK 失败（若最新 Release 暂未附带请手动提供）：{e}")
-                local_core = find_default_core_apk()
-                prompt = f"请拖入本地 HomeMate-Core APK 路径{f' [回车使用 {local_core}]' if local_core else ''}: "
+                print(
+                    f"[INFO] {GITHUB_REPO_CORE} 最新 Release 暂未附带预编译独立 Core APK（{e}）。\n"
+                    "       如需免 NAS 单机一体机，可在 Home Mate Core 仓库运行 `./tools/build_android_core_apk.sh` 构建，"
+                    "或直接拖入本地 `HomeMate-Core-*.apk`；若已有 NAS/电脑运行 Core，可留空改用 NAS IP。"
+                )
+                prompt = f"请拖入本地 HomeMate-Core APK 路径{f' [回车使用 {local_core}]' if local_core else ' [留空将询问 NAS IP]'}: "
                 entered = _clean_dragged_path(input(prompt))
                 core_apk = entered or (local_core or "")
+                if not core_apk:
+                    fallback_host = input("未提供独立 Core APK，请输入 NAS / 服务器局域网 IP（留空则仅装网关指向 127.0.0.1）: ").strip()
+                    if fallback_host:
+                        core_host = fallback_host
+                        standalone = False
     else:
         local_gw = find_default_universal_apk()
         gw_prompt = f"请拖入网关 APK（HomeMate-Gateway-*-universal.apk）{f' [回车使用 {local_gw}]' if local_gw else ''}: "
@@ -2311,7 +2372,12 @@ def main(argv=None):
                     GITHUB_REPO_CORE, CORE_APK_ASSET_RE, mirror_prefix=args.mirror_prefix
                 )
             except Exception as e:
-                print(f"[WARN] Could not auto-download standalone Core APK ({e}); continuing with local/gateway-only.")
+                print(
+                    f"[INFO] {GITHUB_REPO_CORE} latest Release does not currently bundle a prebuilt "
+                    f"HomeMate-Core APK ({e}). Build it from source with `./tools/build_android_core_apk.sh` "
+                    "in yes999zc/home-mate and pass `--core-apk <path>`, or pass `--core-host <NAS_IP>` "
+                    "for gateway-only mode."
+                )
 
     if not args.skip_install:
         gateway_apk = gateway_apk or find_default_universal_apk()

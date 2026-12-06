@@ -102,7 +102,11 @@ public final class OtaSelfInstallTest {
         testManagerUnexpectedThrowableReportsClassAndPersistsDiagLog();
         testManagerStagePushRetriesTransientAdbUnreachableAndSucceeds();
         testManagerDispatchRetriesTransientAdbUnreachableAndSucceeds();
-        System.out.println("PASS: All 50 OtaSelfInstallTest suites passed.");
+        testDownloader206RangeMismatchRetriesCleanFullGet();
+        testManagerPollWindowExpiryPreservesMarkerAndSkipsEarlyFailed();
+        testManagerDispatchMidStreamEofSkipsDuplicateWhenPmActive();
+        testManagerDispatchFinalAttemptMidStreamEofSkipsSweepWhenPmActive();
+        System.out.println("PASS: All 54 OtaSelfInstallTest suites passed.");
     }
 
     // ================================================================== sha256 + helpers
@@ -1955,6 +1959,208 @@ public final class OtaSelfInstallTest {
                 "auth_required not retryable");
         assertTrue(!OtaUpgradeManager.isRetryableAdbFailure(new IOException("adb_sync_failed:ENOSPC")),
                 "sync_failed not retryable");
+        server.close();
+        deleteRecursively(root);
+        deleteRecursively(fallback);
+    }
+
+    private static void testDownloader206RangeMismatchRetriesCleanFullGet() throws Exception {
+        // Server responds 206 with a WRONG Content-Range start offset on the ranged request;
+        // downloader must close that 206, delete stale part, and re-issue a clean GET without Range.
+        final byte[] content = deterministicBytes(32_000, 81);
+        final String sha = sha256HexOf(content);
+        final int cut = 12_000;
+        final List<String> seenRanges = new ArrayList<String>();
+        final ServerSocket ss = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                for (int req = 0; req < 2; req++) {
+                    Socket sock = null;
+                    try {
+                        sock = ss.accept();
+                        byte[] buf = new byte[4096];
+                        int n = sock.getInputStream().read(buf);
+                        String text = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+                        String range = null;
+                        for (String line : text.split("\r\n")) {
+                            if (line.toLowerCase(Locale.US).startsWith("range:")) {
+                                range = line.substring(6).trim();
+                            }
+                        }
+                        synchronized (seenRanges) {
+                            seenRanges.add(range);
+                        }
+                        OutputStream out = sock.getOutputStream();
+                        if (range != null) {
+                            // Misbehaving server returns 206 starting at byte 500 instead of 12000.
+                            byte[] wrongSlice = Arrays.copyOfRange(content, 500, content.length);
+                            out.write(("HTTP/1.1 206 Partial Content\r\n"
+                                    + "Content-Length: " + wrongSlice.length + "\r\n"
+                                    + "Content-Range: bytes 500-" + (content.length - 1) + "/" + content.length + "\r\n\r\n")
+                                    .getBytes(StandardCharsets.UTF_8));
+                            out.write(wrongSlice);
+                        } else {
+                            out.write(("HTTP/1.1 200 OK\r\n"
+                                    + "Content-Length: " + content.length + "\r\n\r\n")
+                                    .getBytes(StandardCharsets.UTF_8));
+                            out.write(content);
+                        }
+                        out.flush();
+                    } catch (IOException ignored) {
+                    } finally {
+                        if (sock != null) {
+                            try { sock.close(); } catch (IOException ignored) {}
+                        }
+                    }
+                }
+            }
+        }, "fake-http-206-mismatch");
+        t.setDaemon(true);
+        t.start();
+
+        File dir = newTempDir();
+        try {
+            writeBytes(new File(dir, OtaStorage.PART_NAME), Arrays.copyOfRange(content, 0, cut));
+            writeMeta(dir, "http://127.0.0.1:" + ss.getLocalPort() + "/hm.apk", sha, cut, content.length);
+            OtaDownloader.DownloadResult r = OtaDownloader.download(
+                    "http://127.0.0.1:" + ss.getLocalPort() + "/hm.apk", sha, dir, null);
+            assertEquals(sha, r.sha256Hex, "clean retry after 206 mismatch verifies exact SHA");
+            assertTrue(Arrays.equals(content, readFile(new File(dir, OtaStorage.APK_NAME))), "exact bytes");
+            synchronized (seenRanges) {
+                assertEquals(2, seenRanges.size(), "issued ranged request then clean retry");
+                assertEquals("bytes=" + cut + "-", seenRanges.get(0), "first request carried Range");
+                assertNull(seenRanges.get(1), "second request omitted Range");
+            }
+        } finally {
+            ss.close();
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void testManagerPollWindowExpiryPreservesMarkerAndSkipsEarlyFailed() throws Exception {
+        // P0-2 regression: default poll window must cover slow RK3229 installs (900s), AND when a
+        // short poll window expires without pm.rc, manager must NOT delete staged APK / marker and
+        // must NOT emit STAGE_FAILED (which would clobber Core's 900s late-completion recovery).
+        assertTrue(OtaUpgradeManager.DEFAULT_INSTALL_POLL_WINDOW_MS >= 600_000L,
+                "DEFAULT_INSTALL_POLL_WINDOW_MS must cover slow RK3229 pm install (>= 600s)");
+        final byte[] content = deterministicBytes(2048, 82);
+        String sha = sha256HexOf(content);
+        FakeHttpServer server = new FakeHttpServer(content, false, false, 0);
+        File root = newTempDir();
+        File fallback = newTempDir();
+        FakeShell shell = new FakeShell(null, "RC=\nOUT_BEGIN\n"); // pm still running past window
+        RecordingSink sink = new RecordingSink();
+        OtaUpgradeManager mgr = new OtaUpgradeManager(
+                root, fallback, sink, shell,
+                new OtaUpgradeManager.DiagnosticLog() { @Override public void log(String line) {} },
+                10L, 60L, 100L);
+        mgr.onCommand(server.url("/hm.apk"), sha, 461L);
+        sink.awaitStage("installing", AWAIT_TIMEOUT_MS, 1);
+        Thread.sleep(200L); // let the 60ms poll window finish cleanly
+        assertEquals(0, sink.countStage("failed"),
+                "poll timeout must NOT emit STAGE_FAILED (preserves Core late-completion recovery)");
+        assertTrue(OtaStorage.markerFile(root).exists(),
+                "inflight marker must remain intact when poll window elapses");
+        assertTrue(new File(root, OtaStorage.APK_NAME).isFile(),
+                "staged apk must NOT be swept while pm install may still be running");
+        server.close();
+        deleteRecursively(root);
+        deleteRecursively(fallback);
+    }
+
+    private static void testManagerDispatchMidStreamEofSkipsDuplicateWhenPmActive() throws Exception {
+        // If dispatch returns mid-stream adb_stream_eof AFTER adbd already launched Pm install,
+        // probing ps sees Pm running and proceeds straight to polling without a duplicate dispatch.
+        final byte[] content = deterministicBytes(2048, 83);
+        String sha = sha256HexOf(content);
+        FakeHttpServer server = new FakeHttpServer(content, false, false, 0);
+        File root = newTempDir();
+        File fallback = newTempDir();
+        final java.util.concurrent.atomic.AtomicInteger pmDispatches =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicInteger pollCount =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        OtaUpgradeManager.ShellRunner shell = new OtaUpgradeManager.ShellRunner() {
+            @Override
+            public synchronized String runShell(String command) throws IOException {
+                if (command.contains("com.android.commands.pm.Pm")) {
+                    pmDispatches.incrementAndGet();
+                    throw new IOException("adb_stream_eof");
+                }
+                if (OtaUpgradeManager.PM_ACTIVE_PROBE_COMMAND.equals(command)) {
+                    // Real Linux /proc/<pid>/cmdline NUL-delimited bytes for app_process Pm install.
+                    return "/init\napp_process\0/system/bin\0com.android.commands.pm.Pm\0install\0-r\0/data/local/tmp/hm-ota/update.apk\n";
+                }
+                if (FakeShell.isPoll(command)) {
+                    int n = pollCount.incrementAndGet();
+                    return n >= 2 ? "RC=0\nOUT_BEGIN\nSuccess\n" : "RC=\nOUT_BEGIN\n";
+                }
+                return "";
+            }
+        };
+        RecordingSink sink = new RecordingSink();
+        OtaUpgradeManager mgr = newManager(root, fallback, sink, shell);
+        mgr.onCommand(server.url("/hm.apk"), sha, 461L);
+        awaitTrue(new java.util.concurrent.Callable<Boolean>() {
+            @Override
+            public Boolean call() {
+                return pollCount.get() >= 2;
+            }
+        }, "reached polling after detecting active pm");
+        assertEquals(1, pmDispatches.get(), "must NOT dispatch a duplicate pm install when Pm is active");
+        assertEquals(0, sink.countStage("failed"), "no failure emitted when active pm succeeds");
+        server.close();
+        deleteRecursively(root);
+        deleteRecursively(fallback);
+    }
+
+    private static void testManagerDispatchFinalAttemptMidStreamEofSkipsSweepWhenPmActive() throws Exception {
+        // Blocker #2 regression: attempts 1-2 fail pre-connect; attempt 3 (final attempt) spawns
+        // Pm install then returns adb_stream_eof. Guard must still run on the final attempt so it
+        // transitions into polling instead of sweeping the APK under running Pm and emitting failed.
+        final byte[] content = deterministicBytes(2048, 84);
+        String sha = sha256HexOf(content);
+        FakeHttpServer server = new FakeHttpServer(content, false, false, 0);
+        File root = newTempDir();
+        File fallback = newTempDir();
+        final java.util.concurrent.atomic.AtomicInteger pmDispatches =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicInteger pollCount =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        OtaUpgradeManager.ShellRunner shell = new OtaUpgradeManager.ShellRunner() {
+            @Override
+            public synchronized String runShell(String command) throws IOException {
+                if (command.contains("com.android.commands.pm.Pm")) {
+                    int n = pmDispatches.incrementAndGet();
+                    if (n < OtaUpgradeManager.DEFAULT_ADB_RETRY_ATTEMPTS) {
+                        throw new IOException("adb_unreachable:connection_refused");
+                    }
+                    throw new IOException("adb_stream_eof");
+                }
+                if (OtaUpgradeManager.PM_ACTIVE_PROBE_COMMAND.equals(command)) {
+                    return "app_process\0/system/bin\0com.android.commands.pm.Pm\0install\0-r\0/data/local/tmp/hm-ota/update.apk\n";
+                }
+                if (FakeShell.isPoll(command)) {
+                    int n = pollCount.incrementAndGet();
+                    return n >= 2 ? "RC=0\nOUT_BEGIN\nSuccess\n" : "RC=\nOUT_BEGIN\n";
+                }
+                return "";
+            }
+        };
+        RecordingSink sink = new RecordingSink();
+        OtaUpgradeManager mgr = newManager(root, fallback, sink, shell);
+        mgr.onCommand(server.url("/hm.apk"), sha, 461L);
+        awaitTrue(new java.util.concurrent.Callable<Boolean>() {
+            @Override
+            public Boolean call() {
+                return pollCount.get() >= 2;
+            }
+        }, "final-attempt adb_stream_eof detected active pm and transitioned to polling");
+        assertEquals(OtaUpgradeManager.DEFAULT_ADB_RETRY_ATTEMPTS, pmDispatches.get(),
+                "dispatched on attempts 1..3");
+        assertEquals(0, sink.countStage("failed"),
+                "must NOT sweep or emit adb_unreachable when final attempt spawned active pm");
         server.close();
         deleteRecursively(root);
         deleteRecursively(fallback);
