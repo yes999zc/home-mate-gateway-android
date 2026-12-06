@@ -78,14 +78,19 @@ public final class LocalKwsEngine {
 
     private static final class PcmBlock {
         final byte[] pcm;
-        final long capturedWallMs;
+        final long capturedMonoNs;
         final boolean quiet;
 
-        PcmBlock(byte[] pcm, long capturedWallMs, boolean quiet) {
+        PcmBlock(byte[] pcm, long capturedMonoNs, boolean quiet) {
             this.pcm = pcm;
-            this.capturedWallMs = capturedWallMs;
+            this.capturedMonoNs = capturedMonoNs;
             this.quiet = quiet;
         }
+    }
+
+    private static long nonZeroNanoTime() {
+        long ns = System.nanoTime();
+        return ns != 0L ? ns : 1L;
     }
 
     public static final class KwsEvent {
@@ -102,6 +107,39 @@ public final class LocalKwsEngine {
         public final double score;
         public final String errorStage;
         public final long detectedWallMs;
+        /** Monotonic {@link System#nanoTime()} captured at spotter match time ({@code 0L} when unset). */
+        public final long detectedMonoNs;
+
+        public KwsEvent(
+                String eventType,
+                String keyword,
+                long fedMs,
+                long lagMs,
+                long wakeDurMs,
+                long maxGapMs,
+                String tier,
+                Boolean l2Passed,
+                boolean vadSpeech,
+                double threshold,
+                double score,
+                String errorStage,
+                long detectedWallMs,
+                long detectedMonoNs) {
+            this.eventType = eventType;
+            this.keyword = keyword;
+            this.fedMs = fedMs;
+            this.lagMs = lagMs;
+            this.wakeDurMs = wakeDurMs;
+            this.maxGapMs = maxGapMs;
+            this.tier = tier;
+            this.l2Passed = l2Passed;
+            this.vadSpeech = vadSpeech;
+            this.threshold = threshold;
+            this.score = score;
+            this.errorStage = errorStage;
+            this.detectedWallMs = detectedWallMs;
+            this.detectedMonoNs = detectedMonoNs;
+        }
 
         public KwsEvent(
                 String eventType,
@@ -117,19 +155,8 @@ public final class LocalKwsEngine {
                 double score,
                 String errorStage,
                 long detectedWallMs) {
-            this.eventType = eventType;
-            this.keyword = keyword;
-            this.fedMs = fedMs;
-            this.lagMs = lagMs;
-            this.wakeDurMs = wakeDurMs;
-            this.maxGapMs = maxGapMs;
-            this.tier = tier;
-            this.l2Passed = l2Passed;
-            this.vadSpeech = vadSpeech;
-            this.threshold = threshold;
-            this.score = score;
-            this.errorStage = errorStage;
-            this.detectedWallMs = detectedWallMs;
+            this(eventType, keyword, fedMs, lagMs, wakeDurMs, maxGapMs,
+                    tier, l2Passed, vadSpeech, threshold, score, errorStage, detectedWallMs, 0L);
         }
 
         public KwsEvent(
@@ -146,7 +173,8 @@ public final class LocalKwsEngine {
                 double score,
                 String errorStage) {
             this(eventType, keyword, fedMs, lagMs, wakeDurMs, maxGapMs,
-                    tier, l2Passed, vadSpeech, threshold, score, errorStage, System.currentTimeMillis());
+                    tier, l2Passed, vadSpeech, threshold, score, errorStage,
+                    System.currentTimeMillis(), nonZeroNanoTime());
         }
     }
 
@@ -381,7 +409,8 @@ public final class LocalKwsEngine {
 
         return new KwsEvent(
                 ev, keyword, fedMs, lagMs, wakeDurMs, maxGapMs,
-                tier, l2Passed, vadSpeech, thr, sc, errorStage, System.currentTimeMillis());
+                tier, l2Passed, vadSpeech, thr, sc, errorStage,
+                System.currentTimeMillis(), nonZeroNanoTime());
     }
 
     public static ValidationResult validateKeywordsTable(String keywordsTxt, Set<String> knownTokens) {
@@ -538,18 +567,19 @@ public final class LocalKwsEngine {
 
             // Wait OUTSIDE `synchronized (this)` so the JNI thread can acquire `synchronized (this)`
             // to read the new thresholds/keywords and signal completion without deadlocking.
-            long deadline = System.currentTimeMillis() + reloadWaitTimeoutMs;
+            long deadlineMonoNs = System.nanoTime() + reloadWaitTimeoutMs * 1_000_000L;
             boolean completed = false;
             boolean ok = false;
             String detail = "reload_timeout";
             synchronized (reloadBarrierLock) {
                 while (completedReloadSeq < targetSeq) {
-                    long rem = deadline - System.currentTimeMillis();
-                    if (rem <= 0L) {
+                    long remNs = deadlineMonoNs - System.nanoTime();
+                    if (remNs <= 0L) {
                         break;
                     }
+                    long remMs = Math.max(1L, (remNs + 999_999L) / 1_000_000L);
                     try {
-                        reloadBarrierLock.wait(rem);
+                        reloadBarrierLock.wait(remMs);
                     } catch (InterruptedException ignored) {
                         Thread.currentThread().interrupt();
                         break;
@@ -617,6 +647,11 @@ public final class LocalKwsEngine {
             return false;
         }
         return (nowWallMs - capturedWallMs) > MAX_PCM_BLOCK_AGE_MS;
+    }
+
+    private static boolean isStalePcmBlockMono(long capturedMonoNs, long nowMonoNs) {
+        long ageNs = nowMonoNs - capturedMonoNs;
+        return ageNs > (MAX_PCM_BLOCK_AGE_MS * 1_000_000L);
     }
 
     public void setLowPowerDevice(boolean lowPower) {
@@ -698,7 +733,7 @@ public final class LocalKwsEngine {
         if (!running || !processReady || pcm16leBytes == null || pcm16leBytes.length == 0) {
             return;
         }
-        PcmBlock block = new PcmBlock(pcm16leBytes, capturedWallMs, quiet);
+        PcmBlock block = new PcmBlock(pcm16leBytes, nonZeroNanoTime(), quiet);
         if (!pcmQueue.offer(block)) {
             if (pcmQueue.poll() != null) {
                 droppedBacklogBlocks.incrementAndGet();
@@ -844,9 +879,10 @@ public final class LocalKwsEngine {
                 }
 
                 long fedSamples = 0L;
-                long lastHitWallMs = 0L;
+                boolean hasLastHit = false;
+                long lastHitMonoNs = 0L;
                 String lastHitKeyword = "";
-                long streamCreatedMs = System.currentTimeMillis();
+                long streamCreatedMonoNs = nonZeroNanoTime();
                 int consecutiveQuietBlocks = 0;
                 float[] kwsAgcGain = new float[]{KWS_AGC_IDLE_FLOOR_GAIN};
 
@@ -855,12 +891,12 @@ public final class LocalKwsEngine {
                     if (block == null || block.pcm == null || block.pcm.length < 2) {
                         continue;
                     }
-                    long nowPollMs = System.currentTimeMillis();
-                    if (isStalePcmBlock(block.capturedWallMs, nowPollMs)) {
+                    long nowPollMonoNs = nonZeroNanoTime();
+                    if (isStalePcmBlockMono(block.capturedMonoNs, nowPollMonoNs)) {
                         int skipped = 1;
                         while (true) {
                             PcmBlock next = pcmQueue.peek();
-                            if (next == null || !isStalePcmBlock(next.capturedWallMs, nowPollMs)) {
+                            if (next == null || !isStalePcmBlockMono(next.capturedMonoNs, nowPollMonoNs)) {
                                 break;
                             }
                             pcmQueue.poll();
@@ -876,11 +912,11 @@ public final class LocalKwsEngine {
                     if (block.quiet) {
                         consecutiveQuietBlocks++;
                         if (consecutiveQuietBlocks >= SILENCE_BLOCKS_FOR_RESET
-                                && (nowPollMs - streamCreatedMs) >= IDLE_STREAM_RESET_INTERVAL_MS) {
+                                && (nowPollMonoNs - streamCreatedMonoNs) >= IDLE_STREAM_RESET_INTERVAL_MS * 1_000_000L) {
                             // Prevent 24/7 native OnlineStream RSS growth & float32 timestamp drift
                             stream.release();
                             stream = spotter.createStream("");
-                            streamCreatedMs = nowPollMs;
+                            streamCreatedMonoNs = nowPollMonoNs;
                             consecutiveQuietBlocks = 0;
                         }
                     } else {
@@ -899,16 +935,19 @@ public final class LocalKwsEngine {
                         if (res != null && res.getKeyword() != null && !res.getKeyword().trim().isEmpty()) {
                             String kw = res.getKeyword().trim();
                             long detectedMs = System.currentTimeMillis();
+                            long detectedMonoNs = nonZeroNanoTime();
                             spotter.reset(stream);
 
-                            if (kw.equals(lastHitKeyword) && (detectedMs - lastHitWallMs) < 750L) {
+                            if (hasLastHit && kw.equals(lastHitKeyword)
+                                    && (detectedMonoNs - lastHitMonoNs) < 750L * 1_000_000L) {
                                 continue;
                             }
+                            hasLastHit = true;
                             lastHitKeyword = kw;
-                            lastHitWallMs = detectedMs;
+                            lastHitMonoNs = detectedMonoNs;
 
                             long fedMs = (fedSamples * 1000L) / 16000L;
-                            long realLagMs = Math.max(0L, Math.min(2000L, detectedMs - block.capturedWallMs));
+                            long realLagMs = Math.max(0L, Math.min(2000L, (detectedMonoNs - block.capturedMonoNs) / 1_000_000L));
                             float[] ts = res.getTimestamps();
                             long wakeDurMs = computeWakeDurationMs(ts);
                             long maxGapMs = computeMaxGapMs(ts);
@@ -921,7 +960,8 @@ public final class LocalKwsEngine {
                             detectionCount.incrementAndGet();
                             KwsEvent hit = new KwsEvent(
                                     "keyword", kw, fedMs, realLagMs, wakeDurMs, maxGapMs,
-                                    tier, Boolean.valueOf(l2Passed), true, snapThr, snapScore, null, detectedMs);
+                                    tier, Boolean.valueOf(l2Passed), true, snapThr, snapScore, null,
+                                    detectedMs, detectedMonoNs);
                             if (listener != null) {
                                 listener.onKeywordDetected(hit, isRetreat);
                             }

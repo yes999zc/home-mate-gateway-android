@@ -282,12 +282,204 @@ public final class SntpClockSyncTest {
         }
     }
 
+    private static void testMonotonicTimeAnchorSurvivesWallClockJumps() throws Exception {
+        final long coreT0 = 1_796_526_758_000L; // 2026-12-06 11:12:38 CST
+        final long[] fakeWallMs = new long[]{coreT0};
+        final long[] fakeMonoNs = new long[]{100_000_000_000L}; // arbitrary non-zero monotonic start
+
+        final List<String> sentFrames = new ArrayList<String>();
+        NorthboundSession session = new NorthboundSession(
+                "r1-study", "phicomm-r1", "2.6.0",
+                new NorthboundSession.FrameTransport() {
+                    @Override
+                    public void sendJsonLine(String jsonLine) {
+                        sentFrames.add(jsonLine);
+                    }
+                },
+                new NorthboundSession.BaseListener());
+        session.setClockForTest(new NorthboundSession.SessionClock() {
+            @Override public long wallTimeMs() { return fakeWallMs[0]; }
+            @Override public long monotonicNanos() { return fakeMonoNs[0]; }
+        });
+
+        // 1. Anchor session to Core's 2026-12-06 time_set
+        session.handleIncomingLine("{\"type\":\"time_set\",\"ts_ms\":" + coreT0 + "}");
+        check(session.nowMs() == coreT0, "initial nowMs must match time_set");
+
+        // 2. Simulate Phicomm R1 RK3229 RTC reset backward ~8.88 years to 2018-01-21 00:00:00 CST
+        //    while real monotonic time advances +52_976 ms and then +7_662 ms.
+        long r1RtcEpoch2018 = 1_516_464_000_000L;
+        fakeWallMs[0] = r1RtcEpoch2018 + 52_976L;
+        fakeMonoNs[0] += 52_976L * 1_000_000L;
+
+        check(session.nowMs() == coreT0 + 52_976L,
+                "nowMs must ignore backward RTC reset to 2018: got=" + session.nowMs());
+
+        LocalKwsEngine.KwsEvent hit1 = new LocalKwsEngine.KwsEvent(
+                "keyword", "你好小瑞", 640L, 45L, 560L, 80L,
+                "real", Boolean.TRUE, true, 0.22, 3.00, null,
+                fakeWallMs[0], fakeMonoNs[0]);
+        session.sendKwsKeywordFact(hit1, -32.4, false, "wake");
+        Map<String, Object> frame1 = MiniJson.parseObject(sentFrames.get(sentFrames.size() - 1));
+        long ts1 = MiniJson.getLong(frame1, "ts", 0L);
+        check(ts1 == coreT0 + 52_976L,
+                "keyword #1 ts must stay in 2026 Core domain: expected=" + (coreT0 + 52_976L) + " got=" + ts1);
+
+        // Advance +7_662 ms (matches 1516464060638 - 1516464052976 in incident log)
+        fakeWallMs[0] += 7_662L;
+        fakeMonoNs[0] += 7_662L * 1_000_000L;
+        LocalKwsEngine.KwsEvent hit2 = new LocalKwsEngine.KwsEvent(
+                "keyword", "你好小瑞", 1200L, 40L, 540L, 70L,
+                "real", Boolean.TRUE, true, 0.22, 3.00, null,
+                fakeWallMs[0], fakeMonoNs[0]);
+        session.sendKwsKeywordFact(hit2, -27.5, false, "wake");
+        Map<String, Object> frame2 = MiniJson.parseObject(sentFrames.get(sentFrames.size() - 1));
+        long ts2 = MiniJson.getLong(frame2, "ts", 0L);
+        check(ts2 == coreT0 + 52_976L + 7_662L,
+                "keyword #2 ts must advance monotonically in 2026: got=" + ts2);
+        check(ts2 - ts1 == 7_662L, "pairwise keyword diff must be exact 7662ms");
+
+        // 3. Simulate sudden forward NTP jump (+1 hour) mid-session while monotonic advances +1000ms
+        fakeWallMs[0] += 3_600_000L;
+        fakeMonoNs[0] += 1_000L * 1_000_000L;
+        long expectedAfterJump = coreT0 + 52_976L + 7_662L + 1_000L;
+        check(session.nowMs() == expectedAfterJump,
+                "nowMs must ignore forward NTP wall-clock jump: got=" + session.nowMs());
+
+        // Legacy 13-arg KwsEvent fallback (detectedMonoNs == 0) still derives Core clock domain
+        LocalKwsEngine.KwsEvent legacyHit = new LocalKwsEngine.KwsEvent(
+                "keyword", "你好小瑞", 1500L, 35L, 520L, 60L,
+                "real", Boolean.TRUE, true, 0.22, 3.00, null, fakeWallMs[0]);
+        session.sendKwsKeywordFact(legacyHit, -29.0, false, "wake");
+        Map<String, Object> frame3 = MiniJson.parseObject(sentFrames.get(sentFrames.size() - 1));
+        long ts3 = MiniJson.getLong(frame3, "ts", 0L);
+        check(ts3 == expectedAfterJump,
+                "legacy wall-only KwsEvent fallback must also stay in Core domain: expected="
+                        + expectedAfterJump + " got=" + ts3);
+    }
+
+    private static void testSameHostLoopbackTracksBootNtpJumpAndIgnoresStaleTimeSet() throws Exception {
+        final long boot2018Ms = 1_516_464_004_822L; // 2018-01-21 00:00:04.822 CST (RK3229 cold boot)
+        final long ntp2026Ms = 1_796_526_842_016L;  // 2026-12-06 11:14:02.016 CST (post-NTP sync)
+        final long[] fakeWallMs = new long[]{boot2018Ms};
+        final long[] fakeMonoNs = new long[]{50_000_000_000L};
+
+        final List<String> sentFrames = new ArrayList<String>();
+        NorthboundSession session = new NorthboundSession(
+                "r1-study", "phicomm-r1", "2.6.0",
+                new NorthboundSession.FrameTransport() {
+                    @Override
+                    public void sendJsonLine(String jsonLine) {
+                        sentFrames.add(jsonLine);
+                    }
+                },
+                new NorthboundSession.BaseListener());
+        session.setClockForTest(new NorthboundSession.SessionClock() {
+            @Override public long wallTimeMs() { return fakeWallMs[0]; }
+            @Override public long monotonicNanos() { return fakeMonoNs[0]; }
+        });
+        session.setSameHostLoopback(true);
+        check(session.isSameHostLoopback(), "sameHostLoopback flag must be readable");
+
+        // Case 1: Cold-boot post-time_set NTP jump (100%-repro hazard with naive TimeAnchor).
+        // Core and Gateway connect at boot in 2018; Core sends time_set(2018) once on hello;
+        // 5 seconds later Android NTP jumps shared OS CLOCK_REALTIME forward +8.88 years to 2026.
+        session.handleIncomingLine("{\"type\":\"time_set\",\"ts_ms\":" + boot2018Ms + "}");
+        check(session.getEffectiveClockOffsetMs() == 0L, "loopback offset must stay 0");
+        check(session.nowMs() == boot2018Ms, "loopback nowMs follows shared 2018 boot clock");
+
+        fakeWallMs[0] = ntp2026Ms;
+        fakeMonoNs[0] += 5_000L * 1_000_000L;
+        check(session.nowMs() == ntp2026Ms,
+                "loopback nowMs MUST follow shared OS NTP jump into 2026, got=" + session.nowMs());
+
+        // Case 2: Exact 2026-12-06 11:14 26ms boot race: Core serialized time_set(2018) BEFORE NTP,
+        // Android NTP jumped OS wall clock to 2026 BEFORE Gateway processed onTimeSetFrame.
+        session.handleIncomingLine("{\"type\":\"time_set\",\"ts_ms\":" + boot2018Ms + "}");
+        check(session.getEffectiveClockOffsetMs() == 0L,
+                "loopback must ignore stale 2018 time_set after NTP jump, got="
+                        + session.getEffectiveClockOffsetMs());
+        check(session.nowMs() == ntp2026Ms,
+                "loopback nowMs must remain in 2026 after stale time_set, got=" + session.nowMs());
+
+        // Normal keyword detection 48s later in 2026 (with 35ms send lag)
+        fakeWallMs[0] += 48_000L;
+        fakeMonoNs[0] += 48_000L * 1_000_000L;
+        long detectMonoNs = fakeMonoNs[0];
+        long detectWallMs = fakeWallMs[0];
+        fakeWallMs[0] += 35L;
+        fakeMonoNs[0] += 35L * 1_000_000L;
+        LocalKwsEngine.KwsEvent hit1 = new LocalKwsEngine.KwsEvent(
+                "keyword", "你好小瑞", 43040L, 45L, 560L, 80L,
+                "real", Boolean.TRUE, true, 0.22, 3.00, null,
+                detectWallMs, detectMonoNs);
+        session.sendKwsKeywordFact(hit1, -32.4, false, "wake");
+        Map<String, Object> frame1 = MiniJson.parseObject(sentFrames.get(sentFrames.size() - 1));
+        long ts1 = MiniJson.getLong(frame1, "ts", 0L);
+        check(ts1 == detectWallMs,
+                "loopback keyword ts must back-project exact 35ms lag in 2026: expected="
+                        + detectWallMs + " got=" + ts1);
+
+        // Case 3: NTP jump occurs BETWEEN KWS detection (2018) and sendKwsKeywordFact (2026, +25ms)
+        long preJumpDetectMonoNs = fakeMonoNs[0];
+        long preJumpWall2018 = boot2018Ms + 60_000L;
+        long postJumpWall2026 = ntp2026Ms + 100_000L;
+        fakeWallMs[0] = postJumpWall2026;
+        fakeMonoNs[0] = preJumpDetectMonoNs + 25L * 1_000_000L;
+        LocalKwsEngine.KwsEvent midJumpHit = new LocalKwsEngine.KwsEvent(
+                "keyword", "你好小瑞", 50720L, 40L, 540L, 70L,
+                "real", Boolean.TRUE, true, 0.22, 3.00, null,
+                preJumpWall2018, preJumpDetectMonoNs);
+        session.sendKwsKeywordFact(midJumpHit, -27.5, false, "wake");
+        Map<String, Object> frame2 = MiniJson.parseObject(sentFrames.get(sentFrames.size() - 1));
+        long ts2 = MiniJson.getLong(frame2, "ts", 0L);
+        check(ts2 == postJumpWall2026 - 25L,
+                "mid-detection NTP jump must project into Core's 2026 wall clock: expected="
+                        + (postJumpWall2026 - 25L) + " got=" + ts2);
+
+        // Case 4: Legacy 13-arg KwsEvent (detectedMonoNs == 0) carrying stale 2018 detectedWallMs
+        // must clamp to current 2026 wall clock instead of leaking 2018 into Arbiter.
+        LocalKwsEngine.KwsEvent staleLegacyHit = new LocalKwsEngine.KwsEvent(
+                "keyword", "你好小瑞", 55000L, 35L, 520L, 60L,
+                "real", Boolean.TRUE, true, 0.22, 3.00, null, preJumpWall2018);
+        session.sendKwsKeywordFact(staleLegacyHit, -29.0, false, "wake");
+        Map<String, Object> frame3 = MiniJson.parseObject(sentFrames.get(sentFrames.size() - 1));
+        long ts3 = MiniJson.getLong(frame3, "ts", 0L);
+        check(ts3 == postJumpWall2026,
+                "stale legacy wall-only hit on loopback must fall back to current 2026 wall clock: expected="
+                        + postJumpWall2026 + " got=" + ts3);
+
+        // Fresh (<=60s) legacy 13-arg hit on loopback preserves its detectedWallMs
+        long freshLegacyWall = postJumpWall2026 - 120L;
+        LocalKwsEngine.KwsEvent freshLegacyHit = new LocalKwsEngine.KwsEvent(
+                "keyword", "你好小瑞", 56000L, 35L, 520L, 60L,
+                "real", Boolean.TRUE, true, 0.22, 3.00, null, freshLegacyWall);
+        session.sendKwsKeywordFact(freshLegacyHit, -29.0, false, "wake");
+        Map<String, Object> frame4 = MiniJson.parseObject(sentFrames.get(sentFrames.size() - 1));
+        long ts4 = MiniJson.getLong(frame4, "ts", 0L);
+        check(ts4 == freshLegacyWall,
+                "fresh legacy wall-only hit on loopback must preserve detectedWallMs: expected="
+                        + freshLegacyWall + " got=" + ts4);
+
+        // Out-of-range detectedMonoNs (>60s old or future) clamps cleanly to [0, 60_000] ms
+        LocalKwsEngine.KwsEvent futureMonoHit = new LocalKwsEngine.KwsEvent(
+                "keyword", "你好小瑞", 57000L, 35L, 520L, 60L,
+                "real", Boolean.TRUE, true, 0.22, 3.00, null,
+                postJumpWall2026, fakeMonoNs[0] + 5_000L * 1_000_000L);
+        session.sendKwsKeywordFact(futureMonoHit, -29.0, false, "wake");
+        Map<String, Object> frame5 = MiniJson.parseObject(sentFrames.get(sentFrames.size() - 1));
+        check(MiniJson.getLong(frame5, "ts", 0L) == postJumpWall2026,
+                "future detectedMonoNs must clamp ageMs to 0");
+    }
+
     public static void main(String[] args) throws Exception {
         testNtpTimestampRoundTrip();
         testBuildClientRequestPacket();
         testParseServerResponsePositiveAndNegativeOffset();
         testRejectsHighRttAndInvalidPackets();
         testLocalUdpFakeNtpServerAndFallback();
+        testMonotonicTimeAnchorSurvivesWallClockJumps();
+        testSameHostLoopbackTracksBootNtpJumpAndIgnoresStaleTimeSet();
         System.out.println("PASS: SntpClockSyncTest (" + passed + " checks passed)");
     }
 }

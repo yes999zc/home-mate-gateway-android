@@ -3659,6 +3659,9 @@ public final class GatewayService extends Service {
                 // install+reboot but never leaves awaiting_reboot. Same PackageManager query
                 // the updater uses.
                 session.setGatewayVersionCode(AppUpdater.getCurrentVersionCode(this));
+                boolean isLoopbackCore = DeviceRoutingPolicy.isLoopbackHost(host)
+                        || (socket.getInetAddress() != null && socket.getInetAddress().isLoopbackAddress());
+                session.setSameHostLoopback(isLoopbackCore);
                 session.setSntpClockSync(sntpClockSync);
                 activeSession = session;
                 session.sendHello();

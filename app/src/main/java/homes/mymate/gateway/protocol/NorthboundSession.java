@@ -180,13 +180,43 @@ public final class NorthboundSession {
     private final AtomicLong micEpochCounter = new AtomicLong(1);
     private final String gatewayBootId;
 
+    /** Clock abstraction for monotonic Core time_set anchoring (injectable in JVM tests). */
+    public interface SessionClock {
+        long wallTimeMs();
+        long monotonicNanos();
+    }
+
+    private static final SessionClock SYSTEM_CLOCK = new SessionClock() {
+        @Override public long wallTimeMs() { return System.currentTimeMillis(); }
+        @Override public long monotonicNanos() { return System.nanoTime(); }
+    };
+
+    /**
+     * Immutable monotonic anchor for Core's {@code time_set} clock domain. Computing wire
+     * timestamps from {@code coreTsMs + (monoNow - anchorMonoNs) / 1_000_000L} isolates all
+     * northbound timestamps ({@code keyword.ts}, {@code audio_chunk.ts}, etc.) from OS wall-clock
+     * jumps (e.g. RK3229 RTC reset to 2018-01-21 or sudden NTP steps mid-session).
+     */
+    private static final class TimeAnchor {
+        final long coreTsMs;
+        final long anchorMonoNs;
+
+        TimeAnchor(long coreTsMs, long anchorMonoNs) {
+            this.coreTsMs = coreTsMs;
+            this.anchorMonoNs = anchorMonoNs;
+        }
+    }
+
     // Session state
+    private volatile SessionClock clock = SYSTEM_CLOCK;
+    private volatile boolean sameHostLoopback = false;
     private volatile boolean helloAckReceived = false;
     private volatile boolean coreSupportsConfigApplyV2 = false;
     private volatile boolean northboundKwsSynced = false;
     private volatile long generation = 0;
     private volatile int negotiatedProtocol = PROTOCOL_V2;
     private volatile long clockOffsetMs = 0;
+    private volatile TimeAnchor coreTimeAnchor = null;
     private volatile SntpClockSync sntpClockSync = null;
     private volatile long stateRevision = 1;
     private volatile boolean aecActive = false;
@@ -1178,12 +1208,56 @@ public final class NorthboundSession {
         return (sntp != null && sntp.hasValidOffset()) ? Long.valueOf(sntp.getOffsetMs()) : null;
     }
 
+    /** Overrides the wall/monotonic clock in pure-JVM tests. */
+    public void setClockForTest(SessionClock testClock) {
+        this.clock = testClock != null ? testClock : SYSTEM_CLOCK;
+    }
+
+    /**
+     * Marks this session as connected to a same-host loopback companion Core (e.g. standalone
+     * Phicomm R1 on {@code 127.0.0.1:8932}). Both processes share the exact same OS
+     * {@code CLOCK_REALTIME}: when Android NTP steps the clock forward after cold boot (e.g. from
+     * RK3229's factory 2018-01-21 RTC epoch to current wall time), Core's {@code SystemTime::now()}
+     * steps immediately while {@code time_set} is only sent once on {@code hello}. Tracking the
+     * shared wall clock directly with zero offset guarantees 0 ms skew between Gateway and Core
+     * across both boot-time races and post-connect NTP steps.
+     */
+    public void setSameHostLoopback(boolean sameHostLoopback) {
+        this.sameHostLoopback = sameHostLoopback;
+        if (sameHostLoopback) {
+            this.clockOffsetMs = 0L;
+            this.coreTimeAnchor = null;
+        }
+    }
+
+    public boolean isSameHostLoopback() {
+        return this.sameHostLoopback;
+    }
+
     public long getEffectiveClockOffsetMs() {
+        if (this.sameHostLoopback) {
+            return 0L;
+        }
+        TimeAnchor anchor = this.coreTimeAnchor;
+        if (anchor != null) {
+            long derivedOffset = nowMs() - clock.wallTimeMs();
+            if (Math.abs(derivedOffset - this.clockOffsetMs) > 50L) {
+                return derivedOffset;
+            }
+        }
         return this.clockOffsetMs;
     }
 
     public long nowMs() {
-        return System.currentTimeMillis() + getEffectiveClockOffsetMs();
+        if (this.sameHostLoopback) {
+            return clock.wallTimeMs();
+        }
+        TimeAnchor anchor = this.coreTimeAnchor;
+        if (anchor != null) {
+            long elapsedMs = (clock.monotonicNanos() - anchor.anchorMonoNs) / 1_000_000L;
+            return anchor.coreTsMs + elapsedMs;
+        }
+        return clock.wallTimeMs() + this.clockOffsetMs;
     }
 
     private long nextSeq() {
@@ -1559,8 +1633,18 @@ public final class NorthboundSession {
     }
 
     private void onTimeSetFrame(Map<String, Object> frame) {
-        long coreTsMs = MiniJson.getLong(frame, "ts_ms", System.currentTimeMillis());
-        this.clockOffsetMs = coreTsMs - System.currentTimeMillis();
+        if (this.sameHostLoopback) {
+            // Same-host loopback Core shares CLOCK_REALTIME with this gateway: never compute a
+            // stale offset across a boot-time NTP step or freeze a pre-NTP 2018 TimeAnchor.
+            this.clockOffsetMs = 0L;
+            this.coreTimeAnchor = null;
+            return;
+        }
+        long nowWall = clock.wallTimeMs();
+        long nowMono = clock.monotonicNanos();
+        long coreTsMs = MiniJson.getLong(frame, "ts_ms", nowWall);
+        this.clockOffsetMs = coreTsMs - nowWall;
+        this.coreTimeAnchor = new TimeAnchor(coreTsMs, nowMono);
     }
 
     private void onMicSessionFrame(Map<String, Object> frame) throws IOException {
@@ -2958,7 +3042,9 @@ public final class NorthboundSession {
             epoch = this.captureEpoch;
             ticket = this.captureTicket;
             inputId = this.captureInputId;
-            emitPresence = (lastPresenceSentMs == 0L || (tsMs - lastPresenceSentMs) >= PRESENCE_COALESCE_INTERVAL_MS);
+            emitPresence = (lastPresenceSentMs == 0L
+                    || tsMs < lastPresenceSentMs
+                    || (tsMs - lastPresenceSentMs) >= PRESENCE_COALESCE_INTERVAL_MS);
             if (emitPresence) {
                 lastPresenceSentMs = tsMs;
             }
@@ -3048,7 +3134,33 @@ public final class NorthboundSession {
         if (hit == null || hit.keyword == null || hit.keyword.isEmpty()) {
             return;
         }
-        long tsMs = hit.detectedWallMs > 0 ? (hit.detectedWallMs + getEffectiveClockOffsetMs()) : nowMs();
+        long tsMs;
+        if (this.sameHostLoopback) {
+            long nowWall = clock.wallTimeMs();
+            if (hit.detectedMonoNs != 0L) {
+                long ageMs = (clock.monotonicNanos() - hit.detectedMonoNs) / 1_000_000L;
+                if (ageMs < 0L) {
+                    ageMs = 0L;
+                } else if (ageMs > 60_000L) {
+                    ageMs = 60_000L;
+                }
+                tsMs = nowWall - ageMs;
+            } else if (hit.detectedWallMs > 0L && Math.abs(nowWall - hit.detectedWallMs) <= 60_000L) {
+                tsMs = hit.detectedWallMs;
+            } else {
+                tsMs = nowWall;
+            }
+        } else {
+            TimeAnchor anchor = this.coreTimeAnchor;
+            if (anchor != null && hit.detectedMonoNs != 0L) {
+                long elapsedMs = (hit.detectedMonoNs - anchor.anchorMonoNs) / 1_000_000L;
+                tsMs = anchor.coreTsMs + elapsedMs;
+            } else if (hit.detectedWallMs > 0L) {
+                tsMs = hit.detectedWallMs + getEffectiveClockOffsetMs();
+            } else {
+                tsMs = nowMs();
+            }
+        }
 
         Map<String, Object> kwFrame = new LinkedHashMap<String, Object>();
         kwFrame.put("type", "keyword");
