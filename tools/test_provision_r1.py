@@ -568,6 +568,311 @@ def test_downloader_on_jvm():
             SERVER_STOPPER(server, tmp_dir)
 
 
+def test_cold_arp_discovery(mod):
+    # 1. macOS / Linux / Windows (EN + ZH) interface parsing & strict exclusion
+    macos_ifconfig = (
+        "lo0: flags=8049<UP,LOOPBACK,RUNNING>\n"
+        "\tinet 127.0.0.1 netmask 0xff000000\n"
+        "utun3: flags=8051<UP,POINTOPOINT,RUNNING>\n"
+        "\tinet 198.18.0.1 --> 198.18.0.1 netmask 0xffff0000\n"
+        "utun4: flags=8051<UP,POINTOPOINT,RUNNING>\n"
+        "\tinet 100.88.12.5 --> 100.88.12.5 netmask 0xffc00000\n"
+        "bridge100: flags=8863<UP,BROADCAST,SMART,RUNNING>\n"
+        "\tinet 192.168.64.1 netmask 0xffffff00\n"
+        "vmnet8: flags=8863<UP,BROADCAST,SMART,RUNNING>\n"
+        "\tinet 172.16.120.1 netmask 0xffffff00\n"
+        "en0: flags=8863<UP,BROADCAST,SMART,RUNNING>\n"
+        "\tinet 192.168.31.20 netmask 0xffffff00 broadcast 192.168.31.255\n"
+    )
+    mac_pairs = mod.parse_ifconfig_iface_ipv4s(macos_ifconfig)
+    mac_subnets = mod.select_scan_subnets(mac_pairs, default_ip="192.168.31.20")
+    record("cold-ARP macOS ifconfig skips lo/Clash/Tailscale/bridge/vmnet",
+           mac_subnets == ["192.168.31"], f"got={mac_subnets}")
+
+    linux_ip_addr = (
+        "1: lo    inet 127.0.0.1/8 scope host lo\n"
+        "2: eth0    inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0\n"
+        "3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n"
+        "4: br-abcdef123456    inet 172.18.0.1/16 scope global br-abcdef123456\n"
+        "5: tailscale0    inet 100.101.2.3/32 scope global tailscale0\n"
+    )
+    lin_pairs = mod.parse_ip_addr_iface_ipv4s(linux_ip_addr)
+    lin_subnets = mod.select_scan_subnets(lin_pairs, default_ip="10.0.2.15")
+    record("cold-ARP Linux ip-addr skips lo/docker/br-/tailscale",
+           lin_subnets == ["10.0.2"], f"got={lin_subnets}")
+
+    win_ipconfig = (
+        "Windows IP 配置\n\n"
+        "以太网适配器 vEthernet (WSL):\n"
+        "   IPv4 地址 . . . . . . . . . . . . : 172.24.16.1\n\n"
+        "未知适配器 Clash:\n"
+        "   IPv4 地址 . . . . . . . . . . . . : 198.18.0.1\n\n"
+        "以太网适配器 Tailscale:\n"
+        "   IPv4 Address. . . . . . . . . . . : 100.99.4.5\n\n"
+        "无线局域网适配器 WLAN:\n"
+        "   IPv4 地址 . . . . . . . . . . . . : 192.168.1.88\n"
+    )
+    win_pairs = mod.parse_ipconfig_iface_ipv4s(win_ipconfig)
+    win_subnets = mod.select_scan_subnets(win_pairs, default_ip="192.168.1.88")
+    record("cold-ARP Windows ipconfig skips WSL/Clash/Tailscale and keeps WLAN",
+           win_subnets == ["192.168.1"], f"got={win_subnets}")
+
+    # Legacy Linux net-tools ifconfig without colon + empty-iface default_ip fallback + GBK/UTF-8 decode safety
+    legacy_ifconfig = (
+        "eth0      Link encap:Ethernet  HWaddr 00:11:22:33:44:55\n"
+        "          inet addr:192.168.77.12  Bcast:192.168.77.255  Mask:255.255.255.0\n"
+    )
+    leg_pairs = mod.parse_ifconfig_iface_ipv4s(legacy_ifconfig)
+    fallback_sub = mod.select_scan_subnets([], default_ip="192.168.77.12")
+    decoded_gbk = mod._decode_cmd_bytes("以太网适配器 WLAN:\r\n".encode("gbk"))
+    record("cold-ARP legacy ifconfig, empty-iface default_ip fallback & non-UTF8 decode safety",
+           leg_pairs == [("eth0", "192.168.77.12")]
+           and fallback_sub == ["192.168.77"]
+           and "WLAN" in decoded_gbk,
+           f"leg={leg_pairs} fb={fallback_sub} dec={decoded_gbk!r}")
+
+    # 2. --subnet validation (accepts valid /24, rejects banned/non-/24)
+    bad_rejected = True
+    for bad in ("127.0.0.0/24", "169.254.1.0/24", "198.18.0.0/24", "198.19.10.0/24",
+                "100.64.0.0/24", "100.127.255.0/24", "8.8.8.0/24", "192.168.0.0/16", "bad"):
+        try:
+            mod.normalize_scan_subnet_prefix(bad)
+            bad_rejected = False
+        except ValueError:
+            pass
+    ok_norm = (
+        mod.normalize_scan_subnet_prefix("192.168.50.0/24") == "192.168.50"
+        and mod.normalize_scan_subnet_prefix("10.1.2.33") == "10.1.2"
+        and mod.normalize_scan_subnet_prefix("172.16.8") == "172.16.8"
+    )
+    record("cold-ARP --subnet validation rejects banned/non-/24 and normalizes valid LAN",
+           bad_rejected and ok_norm)
+
+    # 3. Warm ARP fast path skips active scan; --no-scan blocks fallback when ARP is empty
+    probed = []
+    warm = mod.discover_r1_ips(
+        arp_reader=lambda: "? (192.168.31.40) at 98:bb:99:aa:bb:cc on en0\n",
+        iface_lister=lambda: ([("en0", "192.168.31.20")], "192.168.31.20"),
+        tcp_probe=lambda ip, t: (probed.append(ip) or ip == "192.168.31.40"),
+        candidate_verifier=lambda ip, mac: (False, "", ""),
+    )
+    record("warm ARP hit skips cold /24 scan",
+           warm == [("192.168.31.40", "98:bb:99:aa:bb:cc")] and probed == ["192.168.31.40"],
+           f"warm={warm} probed={probed}")
+
+    no_scan_probed = []
+    no_scan = mod.discover_r1_ips(
+        allow_scan=False,
+        arp_reader=lambda: "",
+        iface_lister=lambda: ([("en0", "192.168.31.20")], "192.168.31.20"),
+        tcp_probe=lambda ip, t: (no_scan_probed.append(ip) or True),
+    )
+    record("--no-scan disables cold-ARP active probing",
+           no_scan == [] and no_scan_probed == [], f"res={no_scan} probed={no_scan_probed}")
+
+    # 4. Cold ARP fallback discovers R1, skips host IP, filters out non-R1 Android TV
+    arp_calls = {"n": 0}
+    def cold_then_warm_arp():
+        arp_calls["n"] += 1
+        if arp_calls["n"] == 1:
+            return ""
+        return (
+            "? (192.168.31.41) at 98:bb:99:11:22:33 on en0\n"
+            "? (192.168.31.99) at aa:bb:cc:44:55:66 on en0\n"
+        )
+    scanned_hosts = []
+    def fake_probe(ip, timeout):
+        scanned_hosts.append(ip)
+        return ip in ("192.168.31.41", "192.168.31.99")
+    verified_calls = []
+    def fake_verify(ip, mac):
+        verified_calls.append((ip, mac))
+        if ip == "192.168.31.41":
+            return (True, mac, "R1")
+        return (False, mac, "MIBOX4")
+    cold_found = mod.discover_r1_ips(
+        arp_reader=cold_then_warm_arp,
+        iface_lister=lambda: ([("en0", "192.168.31.20"), ("utun3", "198.18.0.1")], "192.168.31.20"),
+        tcp_probe=fake_probe,
+        candidate_verifier=fake_verify,
+    )
+    record("cold-ARP fallback scans LAN, excludes host IP, verifies R1 & skips non-R1",
+           cold_found == [("192.168.31.41", "98:bb:99:11:22:33")]
+           and "192.168.31.20" not in scanned_hosts
+           and len(scanned_hosts) == 253
+           and len(verified_calls) == 2,
+           f"found={cold_found} count={len(scanned_hosts)} verified={verified_calls}")
+
+    # 5. verify_r1_adb_candidate: verifies R1, rejects non-R1 & unauthorized, ALWAYS disconnects
+    import time
+    import types
+
+    orig_run_cmd = mod.run_cmd
+    try:
+        disconnects = []
+        shell_cmds = []
+        def mock_adb_run(args, check=True, timeout=60):
+            if "disconnect" in args:
+                disconnects.append(args[-1])
+                return types.SimpleNamespace(returncode=0, stdout="disconnected", stderr="")
+            if "connect" in args:
+                return types.SimpleNamespace(returncode=0, stdout="connected", stderr="")
+            if "devices" in args:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=(
+                        "List of devices attached\n"
+                        "192.168.31.41:5555\tdevice\n"
+                        "192.168.31.42:5555\tdevice\n"
+                        "192.168.31.99:5555\tdevice\n"
+                        "192.168.31.88:5555\tunauthorized\n"
+                    ),
+                    stderr="",
+                )
+            if "shell" in args:
+                serial = args[2]
+                shell_cmds.append(args[4])
+                if serial == "192.168.31.41:5555":
+                    return types.SimpleNamespace(
+                        returncode=0,
+                        stdout="M=R1\nF=Phicomm\nS=22\nW=98:bb:99:11:22:33\n",
+                        stderr="",
+                    )
+                if serial == "192.168.31.42:5555":
+                    # Simulate broken shell output (missing SDK) even when ARP MAC matched OUI
+                    return types.SimpleNamespace(returncode=0, stdout="M=\nF=\nS=\nW=\n", stderr="")
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout="M=MIBOX4\nF=Xiaomi\nS=28\nW=aa:bb:cc:44:55:66\n",
+                    stderr="",
+                )
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        mod.run_cmd = mock_adb_run
+        r1_ok = mod.verify_r1_adb_candidate("192.168.31.41", arp_mac="98:bb:99:11:22:33")
+        empty_sdk_ok = mod.verify_r1_adb_candidate("192.168.31.42", arp_mac="98:bb:99:44:55:66")
+        tv_ok = mod.verify_r1_adb_candidate("192.168.31.99", arp_mac="aa:bb:cc:44:55:66")
+        unauth_ok = mod.verify_r1_adb_candidate("192.168.31.88", arp_mac="")
+        uses_echo_not_printf = all(("echo " in c and "printf" not in c) for c in shell_cmds)
+        record("verify_r1_adb_candidate uses echo (no printf), requires SDK 22, rejects TV/unauth & disconnects",
+               r1_ok[0] is True and empty_sdk_ok[0] is False and tv_ok[0] is False and unauth_ok[0] is False
+               and uses_echo_not_printf
+               and set(disconnects) == {"192.168.31.41:5555", "192.168.31.42:5555", "192.168.31.99:5555", "192.168.31.88:5555"},
+               f"r1={r1_ok} empty_sdk={empty_sdk_ok} tv={tv_ok} unauth={unauth_ok} echo_only={uses_echo_not_printf}")
+    finally:
+        mod.run_cmd = orig_run_cmd
+
+    # 6. Budget boundary with NON-COOPERATIVE slow probe (as_completed timeout must cut off promptly)
+    t0 = time.monotonic()
+    deadline = t0 + 0.18
+    def non_coop_probe(ip, timeout):
+        time.sleep(1.5)
+        return False
+    hits = mod.scan_subnet_adb_ports("192.168.31", max_workers=8, host_timeout=1.5,
+                                     deadline_monotonic=deadline, probe_fn=non_coop_probe)
+    elapsed = time.monotonic() - t0
+    record("cold-ARP scan stops promptly at deadline even with non-cooperative hanging probes",
+           hits == [] and elapsed < 0.6, f"elapsed={elapsed:.3f}s")
+
+    # 7. Cancellation boundary (KeyboardInterrupt propagates cleanly without hanging)
+    try:
+        orig_as_completed = mod.concurrent.futures.as_completed
+        def raise_ki(futs, timeout=None):
+            raise KeyboardInterrupt()
+        mod.concurrent.futures.as_completed = raise_ki
+        ki_caught = False
+        try:
+            mod.scan_subnet_adb_ports("192.168.31", max_workers=4, host_timeout=0.05,
+                                      probe_fn=lambda ip, t: False)
+        except KeyboardInterrupt:
+            ki_caught = True
+        finally:
+            mod.concurrent.futures.as_completed = orig_as_completed
+        record("cold-ARP scan propagates KeyboardInterrupt cleanly without hanging", ki_caught)
+    except Exception as e:
+        record("cold-ARP scan propagates KeyboardInterrupt cleanly without hanging", False, str(e))
+
+    # 8. Multi-candidate handling: CLI fails closed asking for --ip; --wizard numbered picker selects #2
+    orig_resolve = mod.resolve_adb_path
+    orig_discover = mod.discover_r1_ips
+    orig_main = mod.main
+    orig_input = mod.input if hasattr(mod, "input") else None
+    try:
+        mod.resolve_adb_path = lambda override=None, environ=None: ("/usr/bin/adb", [])
+        mod.discover_r1_ips = lambda **kw: [
+            ("192.168.31.41", "98:bb:99:11:22:33"),
+            ("192.168.31.42", "c4:07:2f:44:55:66"),
+        ]
+        rc_multi = mod.main(["--discover"])
+        record("CLI --discover with multiple R1 candidates fails closed asking for --ip",
+               rc_multi == 2, f"rc={rc_multi}")
+
+        # Interactive --wizard selects candidate [2] via numbered picker
+        captured_argv = {}
+        answers = iter(["2", "2", "192.168.31.10", "书房", "2", "/tmp/gw.apk"])
+        mod.input = lambda prompt="": next(answers)
+        def capture_main(argv=None):
+            captured_argv["argv"] = list(argv or [])
+            return 0
+        mod.main = capture_main
+        rc_wiz = mod.run_interactive_wizard()
+        argv_list = captured_argv.get("argv", [])
+        picked_ip = argv_list[argv_list.index("--ip") + 1] if "--ip" in argv_list else ""
+        record("wizard multi-candidate numbered picker selects chosen R1 IP",
+               rc_wiz == 0 and picked_ip == "192.168.31.42", f"rc={rc_wiz} picked={picked_ip}")
+    finally:
+        mod.resolve_adb_path = orig_resolve
+        mod.discover_r1_ips = orig_discover
+        mod.main = orig_main
+        if orig_input is None and hasattr(mod, "input"):
+            delattr(mod, "input")
+        elif orig_input is not None:
+            mod.input = orig_input
+
+
+def test_r1_installer_packaging():
+    import ast
+    import zipfile
+
+    pkg_path = os.path.join(REPO_ROOT, "tools", "package_r1_installer.py")
+    spec = importlib.util.spec_from_file_location("package_r1_installer", pkg_path)
+    pkg_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pkg_mod)
+
+    # Verify provision_r1.py uses zero third-party pip dependencies (stdlib only)
+    src = open(PROVISION_PATH, "r", encoding="utf-8").read()
+    tree = ast.parse(src)
+    stdlib = getattr(sys, "stdlib_module_names", set())
+    non_stdlib = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if stdlib and top not in stdlib:
+                    non_stdlib.append(top)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".")[0]
+            if stdlib and top not in stdlib:
+                non_stdlib.append(top)
+    record("provision_r1.py uses Python 3 standard library only (zero pip deps)",
+           non_stdlib == [], f"non_stdlib={non_stdlib}")
+
+    with tempfile.TemporaryDirectory() as td:
+        from pathlib import Path
+        zip_path = pkg_mod.build_zip("test-coldarp", Path(td))
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = set(zf.namelist())
+            bundled_py = zf.read("HomeMate-R1-Installer-vtest-coldarp/provision_r1.py")
+            expected_py = open(PROVISION_PATH, "rb").read()
+            readme_txt = zf.read("HomeMate-R1-Installer-vtest-coldarp/README-小白必读.txt").decode("utf-8")
+        record("HomeMate-R1-Installer zip bundles updated provision_r1.py & launchers",
+               bundled_py == expected_py
+               and "HomeMate-R1-Installer-vtest-coldarp/install_r1_windows.bat" in names
+               and "HomeMate-R1-Installer-vtest-coldarp/install_r1_macos.command" in names
+               and "HomeMate-R1-Installer-vtest-coldarp/firstinstall/hm-dl.dex" in names
+               and "--subnet" in readme_txt,
+               f"entries={len(names)}")
+
+
 def test_dex_artifact():
     if not os.path.isfile(DOWNLOADER_DEX):
         record("prebuilt dex present", False, DOWNLOADER_DEX)
@@ -592,6 +897,8 @@ def main():
     test_adb_retry_semantics(mod)
     test_cleanup_keep_semantics(mod)
     test_lan_ip_picker(mod)
+    test_cold_arp_discovery(mod)
+    test_r1_installer_packaging()
     test_pm_readability(mod)
     test_core_process_gate(mod)
     test_localhost_server(mod)

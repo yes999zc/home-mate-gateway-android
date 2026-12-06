@@ -48,7 +48,7 @@
 - **macOS**：在解压后的文件夹右键 **`install_r1_macos.command`** → 点「打开」（首次如提示未知开发者，按住 Control 点击打开）
 - **命令行交互向导**：在解压目录直接运行 `python3 provision_r1.py --wizard`
 
-> **自动扫描找不到 R1 IP 怎么办？** `--discover` 依赖本机 ARP 缓存，刚连网的新设备可能不在缓存中。直接打开家里路由器管理后台，找到名为 `phicomm` / `R1` / `android` 的局域网 IP 手动输入向导即可。
+> **自动发现（`--discover`）与冷 ARP 兜底探测**：`--discover` 会先查本机 ARP 缓存；若新配网设备不在缓存中，会自动并发轻探测本机有效局域网 `/24` 网段的 `:5555` 端口（自动跳过回环、Docker/虚拟机网桥、Tailscale `100.64.0.0/10` 与 Clash TUN `198.18.0.0/15`）并校验 R1 身份后再继续。也支持用 `--subnet <网段/24>` 指定扫描网段、`--no-scan` 关闭主动探测，或直接从路由器后台查 IP 传入 `--ip`。
 
 向导会自动完成局域网发现 R1、询问「免 NAS 单机一体机」还是「连接已有 NAS Core」、从 GitHub Releases 自动下载预编译签名 APK 并校验 `SHA256SUMS.txt`（国内慢时可按提示输入 GitHub 镜像加速前缀 `--mirror-prefix`），然后 1 秒 ADB 点火 + 纯 HTTP 传包安装并拉起服务。
 

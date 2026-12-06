@@ -32,6 +32,7 @@ Also supports:
     marker/rc idempotency state machine, df parser) with zero device and zero network.
 """
 import argparse
+import concurrent.futures
 import functools
 import glob
 import hashlib
@@ -163,11 +164,27 @@ def resolve_adb_path(override=None, environ=None):
     return (None, tried)
 
 
+def _decode_cmd_bytes(raw):
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        import locale
+        enc = locale.getpreferredencoding(False) or "utf-8"
+        return raw.decode(enc, errors="replace")
+
+
 def run_cmd(args, check=True, timeout=60):
-    proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
-    if check and proc.returncode != 0:
-        raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(args)}\n{proc.stdout}\n{proc.stderr}")
-    return proc
+    proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    stdout = _decode_cmd_bytes(proc.stdout)
+    stderr = _decode_cmd_bytes(proc.stderr)
+    completed = subprocess.CompletedProcess(proc.args, proc.returncode, stdout=stdout, stderr=stderr)
+    if check and completed.returncode != 0:
+        raise RuntimeError(f"Command failed ({completed.returncode}): {' '.join(args)}\n{completed.stdout}\n{completed.stderr}")
+    return completed
 
 
 def adb(serial, *args, check=True, timeout=60, retry=True):
@@ -224,11 +241,11 @@ def adb_pm(serial, pm_args, check=True, timeout=120):
     return adb_shell(serial, cmd, check=check, timeout=timeout)
 
 
-def parse_arp_table_phicomm(arp_output):
-    """Parse ``arp -a`` output (macOS/Linux colon MACs and Windows hyphen MACs) for Phicomm OUIs."""
-    matches = []
+def parse_arp_table_all(arp_output):
+    """Parse ``arp -a`` output into ``{ip: mac_norm}`` across macOS/Linux/Windows formats."""
+    entries = {}
     if not arp_output:
-        return matches
+        return entries
     for line in arp_output.splitlines():
         m_ip = re.search(r"\(?(\d{1,3}(?:\.\d{1,3}){3})\)?", line)
         m_mac = re.search(r"([0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2}){5})", line)
@@ -238,21 +255,383 @@ def parse_arp_table_phicomm(arp_output):
         if len(octets) != 6:
             continue
         mac_norm = ":".join(p.zfill(2).lower() for p in octets)
+        entries[m_ip.group(1)] = mac_norm
+    return entries
+
+
+def parse_arp_table_phicomm(arp_output):
+    """Parse ``arp -a`` output (macOS/Linux colon MACs and Windows hyphen MACs) for Phicomm OUIs."""
+    matches = []
+    for ip, mac_norm in parse_arp_table_all(arp_output).items():
         if any(mac_norm.startswith(pref) for pref in PHICOMM_MAC_PREFIXES):
-            matches.append((m_ip.group(1), mac_norm))
+            matches.append((ip, mac_norm))
     return matches
 
 
-def discover_r1_ips():
-    """Scan local ARP table for Phicomm OUI prefixes with ADB port 5555 open."""
-    candidates = []
+TAILSCALE_CGNAT_CIDR = "100.64.0.0/10"
+COLD_SCAN_DEFAULT_WORKERS = 32
+COLD_SCAN_HOST_TIMEOUT_S = 0.25
+COLD_SCAN_BUDGET_S = 8.0
+COLD_SCAN_MAX_SUBNETS = 3
+
+VIRTUAL_IFACE_PREFIXES = (
+    "lo",
+    "utun",
+    "tun",
+    "tap",
+    "wg",
+    "tailscale",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "vmnet",
+    "vboxnet",
+    "bridge",
+    "anpi",
+    "awdl",
+    "llw",
+    "ap1",
+    "p2p",
+    "zt",
+    "cni",
+    "flannel",
+    "kube",
+    "podman",
+    "orb",
+    "colima",
+)
+
+WINDOWS_VIRTUAL_ADAPTER_RE = re.compile(
+    r"(vethernet|wsl|hyper-v|vmware|virtualbox|docker|tailscale|clash|mihomo|"
+    r"wintun|wireguard|zerotier|tap-windows|loopback|teredo|isatap|bluetooth|npcap)",
+    re.IGNORECASE,
+)
+
+R1_MODEL_TOKEN_RE = re.compile(r"(?:\br1\b|phicomm)", re.IGNORECASE)
+
+
+def _is_excluded_scan_iface(iface_name):
+    """Pure: skip loopback, VPN/TUN, Docker/VM bridges, and Apple P2P interfaces."""
+    name = str(iface_name or "").strip()
+    if not name:
+        return False
+    lower = name.lower()
+    if any(lower.startswith(pref) for pref in VIRTUAL_IFACE_PREFIXES):
+        return True
+    if WINDOWS_VIRTUAL_ADAPTER_RE.search(name):
+        return True
+    return False
+
+
+def _is_excluded_scan_ip(ip_text):
+    """Pure: whether an IPv4 address must NEVER be cold-ARP scanned.
+
+    Strictly excludes invalid IPv4, loopback (127/8), link-local (169.254/16),
+    Clash/Mihomo TUN fake-IP (198.18.0.0/15), Tailscale/CGNAT (100.64.0.0/10),
+    and non-RFC1918 public addresses.
+    """
+    if _is_banned_lan_ip(ip_text):
+        return True
+    if _ipv4_in_cidr(ip_text, TAILSCALE_CGNAT_CIDR):
+        return True
+    if not _is_private_ipv4(ip_text):
+        return True
+    return False
+
+
+def normalize_scan_subnet_prefix(subnet_text):
+    """Pure: validate and normalize ``--subnet`` (e.g. ``192.168.1.0/24``) to ``a.b.c``."""
+    raw = str(subnet_text or "").strip()
+    if not raw:
+        raise ValueError("Empty --subnet value.")
+    if "/" in raw:
+        ip_part, bits_part = raw.split("/", 1)
+        try:
+            bits = int(bits_part)
+        except ValueError as e:
+            raise ValueError(f"Invalid --subnet CIDR '{raw}': prefix length must be /24.") from e
+        if bits != 24:
+            raise ValueError(f"Unsupported --subnet '{raw}': only /24 subnets are permitted for cold-ARP scan.")
+    else:
+        parts = raw.split(".")
+        if len(parts) == 3:
+            ip_part = f"{raw}.0"
+        elif len(parts) == 4:
+            ip_part = raw
+        else:
+            raise ValueError(f"Invalid --subnet '{raw}': expected e.g. 192.168.1.0/24.")
+    if _ipv4_int(ip_part) is None:
+        raise ValueError(f"Invalid IPv4 in --subnet '{raw}'.")
+    if _is_excluded_scan_ip(ip_part):
+        raise ValueError(
+            f"Refusing to scan excluded/non-LAN subnet '{raw}' "
+            "(loopback, link-local, Clash 198.18.0.0/15, Tailscale 100.64.0.0/10, and public ranges are blocked)."
+        )
+    octets = ip_part.split(".")
+    return ".".join(octets[:3])
+
+
+def select_scan_subnets(iface_ips, explicit_subnet=None, default_ip=None, max_subnets=COLD_SCAN_MAX_SUBNETS):
+    """Pure: choose ordered, deduplicated RFC1918 /24 prefixes safe for cold-ARP scanning."""
+    if explicit_subnet:
+        return [normalize_scan_subnet_prefix(explicit_subnet)]
+
+    valid_prefixes = []
+    seen = set()
+    default_prefix = None
+    if default_ip and not _is_excluded_scan_ip(default_ip):
+        default_prefix = ".".join(default_ip.split(".")[:3])
+
+    for iface, ip in iface_ips or ():
+        if _is_excluded_scan_iface(iface):
+            continue
+        if _is_excluded_scan_ip(ip):
+            continue
+        prefix = ".".join(ip.split(".")[:3])
+        if prefix not in seen:
+            seen.add(prefix)
+            valid_prefixes.append(prefix)
+
+    if default_prefix and default_prefix in seen:
+        valid_prefixes.remove(default_prefix)
+        valid_prefixes.insert(0, default_prefix)
+    elif default_prefix and not valid_prefixes:
+        # Fallback when ifconfig/ip/ipconfig yielded no entries but UDP route probe
+        # found a valid non-excluded RFC1918 local address.
+        valid_prefixes.append(default_prefix)
+
+    return valid_prefixes[: max(1, int(max_subnets))]
+
+
+def is_phicomm_r1_fingerprint(model, manufacturer, sdk, wlan0_mac="", arp_mac="", require_sdk_22=False):
+    """Pure: verify ADB/ARP identity belongs to a Phicomm R1 before accepting a scanned host."""
+    model_s = str(model or "").strip()
+    mfg_s = str(manufacturer or "").strip()
+    sdk_s = str(sdk or "").strip()
+
+    if require_sdk_22 and sdk_s != "22":
+        return False
+
+    for mac_raw in (wlan0_mac, arp_mac):
+        mac = parse_wlan_mac(mac_raw) if mac_raw else None
+        if mac and any(mac.startswith(pref) for pref in PHICOMM_MAC_PREFIXES):
+            # Reject obvious non-R1 modern Android devices even if somehow spoofed
+            if sdk_s and sdk_s != "22":
+                return False
+            return True
+
+    # Fallback when MAC is routed/unavailable: require Android 5.1 (API 22) + R1/Phicomm markers
+    if sdk_s == "22":
+        if R1_MODEL_TOKEN_RE.search(model_s) or R1_MODEL_TOKEN_RE.search(mfg_s):
+            return True
+    return False
+
+
+def scan_subnet_adb_ports(
+    prefix,
+    exclude_ips=None,
+    max_workers=COLD_SCAN_DEFAULT_WORKERS,
+    host_timeout=COLD_SCAN_HOST_TIMEOUT_S,
+    deadline_monotonic=None,
+    probe_fn=None,
+):
+    """Concurrently probe TCP :5555 across ``<prefix>.1..254`` with strict concurrency & budget."""
+    excluded = set(exclude_ips or ())
+    probe = probe_fn or (lambda ip, timeout: _tcp_open(ip, 5555, timeout=timeout))
+    hosts = [f"{prefix}.{i}" for i in range(1, 255) if f"{prefix}.{i}" not in excluded]
+    open_ips = []
+    if not hosts:
+        return open_ips
+
+    stop_event = threading.Event()
+
+    def _check_one(ip):
+        if stop_event.is_set():
+            return None
+        if deadline_monotonic is not None:
+            rem = deadline_monotonic - time.monotonic()
+            if rem <= 0:
+                stop_event.set()
+                return None
+            eff_timeout = min(host_timeout, max(0.05, rem))
+        else:
+            eff_timeout = host_timeout
+        try:
+            return ip if probe(ip, eff_timeout) else None
+        except Exception:
+            return None
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers)))
+    futures = []
     try:
-        out = run_cmd(["arp", "-a"], check=False, timeout=10).stdout
-        for ip, mac_norm in parse_arp_table_phicomm(out):
-            if _tcp_open(ip, 5555, timeout=1.0):
-                candidates.append((ip, mac_norm))
+        for ip in hosts:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                stop_event.set()
+                break
+            futures.append(executor.submit(_check_one, ip))
+
+        wait_timeout = None
+        if deadline_monotonic is not None:
+            wait_timeout = max(0.0, deadline_monotonic - time.monotonic())
+
+        try:
+            completed_iter = (
+                concurrent.futures.as_completed(futures, timeout=wait_timeout)
+                if wait_timeout is not None
+                else concurrent.futures.as_completed(futures)
+            )
+            for fut in completed_iter:
+                try:
+                    hit = fut.result()
+                    if hit:
+                        open_ips.append(hit)
+                except Exception:
+                    continue
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    stop_event.set()
+                    break
+        except concurrent.futures.TimeoutError:
+            stop_event.set()
+    except KeyboardInterrupt:
+        stop_event.set()
+        raise
+    finally:
+        stop_event.set()
+        for fut in futures:
+            fut.cancel()
+        executor.shutdown(wait=False)
+
+    open_ips.sort(key=lambda ip: _ipv4_int(ip) or 0)
+    return open_ips
+
+
+def verify_r1_adb_candidate(ip, arp_mac="", adb_timeout=4.0):
+    """Verify a :5555-open LAN host is a Phicomm R1 via short read-only ADB props; always disconnects."""
+    serial = f"{ip}:5555"
+    try:
+        run_cmd([ADB_BIN, "connect", serial], check=False, timeout=adb_timeout)
+        dev_out = run_cmd([ADB_BIN, "devices"], check=False, timeout=adb_timeout).stdout or ""
+        if not re.search(rf"^{re.escape(serial)}\s+device\b", dev_out, re.MULTILINE):
+            return (False, arp_mac or "", "")
+        # Android 5.1.1 (mksh + toolbox) on stock R1 has NO `printf` binary; use pure `echo`.
+        probe_cmd = (
+            'echo "M=$(getprop ro.product.model)"; '
+            'echo "F=$(getprop ro.product.manufacturer)"; '
+            'echo "S=$(getprop ro.build.version.sdk)"; '
+            'echo "W=$(cat /sys/class/net/wlan0/address 2>/dev/null)"'
+        )
+        res = run_cmd([ADB_BIN, "-s", serial, "shell", probe_cmd], check=False, timeout=adb_timeout)
+        if res.returncode != 0:
+            return (False, arp_mac or "", "")
+        out = res.stdout or ""
+        vals = {}
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip()
+        model = vals.get("M", "")
+        mfg = vals.get("F", "")
+        sdk = vals.get("S", "")
+        wlan_mac = parse_wlan_mac(vals.get("W", "")) or ""
+        ok = is_phicomm_r1_fingerprint(
+            model,
+            mfg,
+            sdk,
+            wlan0_mac=wlan_mac,
+            arp_mac=arp_mac,
+            require_sdk_22=True,
+        )
+        return (ok, wlan_mac or arp_mac or "", model)
     except Exception:
-        pass
+        return (False, arp_mac or "", "")
+    finally:
+        try:
+            run_cmd([ADB_BIN, "disconnect", serial], check=False, timeout=3)
+        except Exception:
+            pass
+
+
+def _read_arp_stdout():
+    try:
+        return run_cmd(["arp", "-a"], check=False, timeout=10).stdout or ""
+    except Exception:
+        return ""
+
+
+def discover_r1_ips(
+    subnet=None,
+    allow_scan=True,
+    max_workers=COLD_SCAN_DEFAULT_WORKERS,
+    host_timeout=COLD_SCAN_HOST_TIMEOUT_S,
+    scan_budget_s=COLD_SCAN_BUDGET_S,
+    arp_reader=None,
+    iface_lister=None,
+    tcp_probe=None,
+    candidate_verifier=None,
+):
+    """Discover Phicomm R1 on LAN: warm ARP OUI fast path + bounded cold-ARP /24 fallback."""
+    read_arp = arp_reader or _read_arp_stdout
+    probe = tcp_probe or (lambda ip, timeout: _tcp_open(ip, 5555, timeout=timeout))
+    verify = candidate_verifier or (lambda ip, mac: verify_r1_adb_candidate(ip, arp_mac=mac))
+
+    # 1. Warm ARP fast path (skipped only when user explicitly asks to scan a specific --subnet)
+    candidates = []
+    if not subnet:
+        try:
+            out = read_arp()
+            for ip, mac_norm in parse_arp_table_phicomm(out):
+                if probe(ip, 1.0):
+                    candidates.append((ip, mac_norm))
+        except Exception:
+            pass
+        if candidates or not allow_scan:
+            return candidates
+
+    if not allow_scan:
+        return candidates
+
+    # 2. Cold ARP fallback: bounded concurrent TCP :5555 probe on valid local LAN /24 subnet(s)
+    iface_ips, default_ip = (
+        iface_lister() if iface_lister is not None else list_local_iface_ipv4s()
+    )
+    prefixes = select_scan_subnets(iface_ips, explicit_subnet=subnet, default_ip=default_ip)
+    if not prefixes:
+        return candidates
+
+    local_ips = {ip for _, ip in (iface_ips or ())}
+    if default_ip:
+        local_ips.add(default_ip)
+
+    deadline = time.monotonic() + max(0.2, float(scan_budget_s))
+    open_ips = []
+    seen_open = set()
+    for prefix in prefixes:
+        if time.monotonic() >= deadline:
+            break
+        hits = scan_subnet_adb_ports(
+            prefix,
+            exclude_ips=local_ips,
+            max_workers=max_workers,
+            host_timeout=host_timeout,
+            deadline_monotonic=deadline,
+            probe_fn=probe,
+        )
+        for ip in hits:
+            if ip not in seen_open:
+                seen_open.add(ip)
+                open_ips.append(ip)
+
+    if not open_ips:
+        return candidates
+
+    # Re-read ARP table after TCP probes populated kernel neighbor entries
+    refreshed_arp = parse_arp_table_all(read_arp())
+    for ip in open_ips:
+        arp_mac = refreshed_arp.get(ip, "")
+        ok, resolved_mac, _model = verify(ip, arp_mac)
+        if ok:
+            candidates.append((ip, resolved_mac or arp_mac or "unknown"))
     return candidates
 
 
@@ -788,34 +1167,99 @@ def _is_banned_lan_ip(ip_text):
     return False
 
 
-def parse_ifconfig_ipv4s(out):
-    """Extract IPv4 addresses of non-utun interfaces from POSIX ``ifconfig -a`` output."""
-    ips = []
+def parse_ifconfig_iface_ipv4s(out):
+    """Extract ``(iface_name, ipv4)`` pairs from POSIX ``ifconfig -a`` output."""
+    pairs = []
     if not out:
-        return ips
+        return pairs
     current_iface = ""
     for line in out.splitlines():
-        iface_match = re.match(r"^([A-Za-z0-9_.-]+):\s", line)
+        iface_match = re.match(r"^([A-Za-z0-9_.-]+)(?::\s|\s+Link\b)", line)
         if iface_match:
             current_iface = iface_match.group(1)
             continue
         inet_match = re.search(r"\binet (?:addr:)?(\d+\.\d+\.\d+\.\d+)\b", line)
-        if inet_match and current_iface and not current_iface.startswith("utun"):
-            ips.append(inet_match.group(1))
-    return ips
+        if inet_match and current_iface:
+            pairs.append((current_iface, inet_match.group(1)))
+    return pairs
+
+
+def parse_ip_addr_iface_ipv4s(out):
+    """Extract ``(iface_name, ipv4)`` pairs from Linux ``ip -o -4 addr show`` output."""
+    pairs = []
+    if not out:
+        return pairs
+    for line in out.splitlines():
+        m = re.match(r"^\d+:\s+([A-Za-z0-9_.@-]+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/\d+", line.strip())
+        if m:
+            pairs.append((m.group(1), m.group(2)))
+    return pairs
+
+
+def parse_ipconfig_iface_ipv4s(out):
+    """Extract ``(adapter_name, ipv4)`` pairs from Windows ``ipconfig`` output (EN & ZH)."""
+    pairs = []
+    if not out:
+        return pairs
+    current_adapter = ""
+    for line in out.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not line[0].isspace() and stripped.endswith(":"):
+            current_adapter = stripped.rstrip(":")
+            continue
+        if re.search(r"(?:IPv4|IP Address|IPv4\s*地址)", line, re.IGNORECASE):
+            m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", line)
+            if m:
+                pairs.append((current_adapter or "unknown", m.group(1)))
+    return pairs
+
+
+def parse_ifconfig_ipv4s(out):
+    """Extract IPv4 addresses of non-utun interfaces from POSIX ``ifconfig -a`` output."""
+    return [ip for iface, ip in parse_ifconfig_iface_ipv4s(out) if not iface.startswith("utun")]
 
 
 def parse_ipconfig_ipv4s(out):
     """Extract IPv4 addresses from Windows ``ipconfig`` output (English & Chinese locales)."""
-    ips = []
-    if not out:
-        return ips
-    for line in out.splitlines():
-        if re.search(r"(?:IPv4|IP Address|IPv4\s*地址)", line, re.IGNORECASE):
-            m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", line)
-            if m:
-                ips.append(m.group(1))
-    return ips
+    return [ip for _, ip in parse_ipconfig_iface_ipv4s(out)]
+
+
+def list_local_iface_ipv4s():
+    """Enumerate ``([(iface_name, ipv4), ...], default_route_ip)`` for cold-ARP subnet selection."""
+    default_ip = None
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        ip = probe.getsockname()[0]
+        if ip:
+            default_ip = ip
+    except OSError:
+        pass
+    finally:
+        probe.close()
+
+    pairs = []
+    if os.name == "nt":
+        try:
+            out = run_cmd(["ipconfig"], check=False, timeout=10).stdout or ""
+            pairs.extend(parse_ipconfig_iface_ipv4s(out))
+        except Exception:
+            pass
+    else:
+        try:
+            out = run_cmd(["ifconfig", "-a"], check=False, timeout=10).stdout or ""
+            pairs.extend(parse_ifconfig_iface_ipv4s(out))
+        except Exception:
+            pass
+        if not pairs:
+            try:
+                out = run_cmd(["ip", "-o", "-4", "addr", "show"], check=False, timeout=10).stdout or ""
+                pairs.extend(parse_ip_addr_iface_ipv4s(out))
+            except Exception:
+                pass
+    return pairs, default_ip
 
 
 def list_local_ipv4s(target_ip=None):
@@ -1859,7 +2303,7 @@ def _clean_dragged_path(raw):
     return os.path.expanduser(text.replace("\\ ", " "))
 
 
-def run_interactive_wizard():
+def run_interactive_wizard(subnet=None, no_scan=False):
     """Beginner-friendly interactive wizard for Phicomm R1 first-install."""
     print("============================================================")
     print("  Home Mate · 小瑞  斐讯 R1 一键安装向导 (ADB 1秒点火 + HTTP安装器)")
@@ -1876,13 +2320,27 @@ def run_interactive_wizard():
     set_adb_bin(adb_path)
     print(f"[OK] 已检测到 adb: {adb_path}")
 
-    print("[扫描] 正在局域网查找已联网的斐讯 R1 ...")
-    found = discover_r1_ips()
-    default_ip = found[0][0] if found else ""
-    if default_ip:
+    print("[扫描] 正在局域网查找已联网的斐讯 R1（ARP 热表 + 冷 ARP 兜底探测）...")
+    try:
+        found = discover_r1_ips(subnet=subnet, allow_scan=not no_scan)
+    except ValueError as e:
+        print(f"[WARN] 网段参数无效：{e}")
+        found = []
+
+    if len(found) == 1:
+        default_ip = found[0][0]
         print(f"[发现] 找到斐讯 R1: {default_ip} (MAC {found[0][1]})")
         ip_in = input(f"请输入 R1 局域网 IP [直接回车使用 {default_ip}]: ").strip()
         target_ip = ip_in or default_ip
+    elif len(found) > 1:
+        print(f"[发现] 局域网中发现 {len(found)} 台斐讯 R1：")
+        for idx, (cand_ip, cand_mac) in enumerate(found, 1):
+            print(f"  [{idx}] {cand_ip} (MAC {cand_mac})")
+        pick = input(f"请输入序号 [1-{len(found)}] 或直接输入 R1 局域网 IP [默认 1]: ").strip() or "1"
+        if pick.isdigit() and 1 <= int(pick) <= len(found):
+            target_ip = found[int(pick) - 1][0]
+        else:
+            target_ip = pick
     else:
         target_ip = input("未自动扫描到 R1，请手动输入 R1 局域网 IP（可在路由器后台查看）: ").strip()
     if not target_ip:
@@ -2225,7 +2683,12 @@ def main(argv=None):
     p = argparse.ArgumentParser(description="Home Mate Phicomm R1 zero-scrcpy provisioning & hardware control tool")
     p.add_argument("--wizard", action="store_true", help="Launch beginner-friendly interactive setup wizard")
     p.add_argument("--ip", help="Phicomm R1 LAN IP address (optional if --discover finds it)")
-    p.add_argument("--discover", action="store_true", help="Auto-discover Phicomm R1 on LAN via ARP OUI + ADB :5555")
+    p.add_argument("--discover", action="store_true",
+                   help="Auto-discover Phicomm R1 on LAN (warm ARP OUI + bounded cold-ARP /24 fallback)")
+    p.add_argument("--subnet", default="",
+                   help="Restrict cold-ARP fallback scan to a specific RFC1918 /24 subnet (e.g. 192.168.1.0/24)")
+    p.add_argument("--no-scan", action="store_true",
+                   help="Disable active /24 TCP :5555 cold-ARP fallback scan (warm ARP table only)")
     p.add_argument("--restore-stock", action="store_true", help="Reversibly unhide stock Phicomm cloud-ASR packages")
     p.add_argument("--r1-control", action="store_true", help="Send live R1 hardware control flags without re-provisioning")
 
@@ -2292,7 +2755,7 @@ def main(argv=None):
     args = p.parse_args(raw_args)
 
     if args.wizard:
-        return run_interactive_wizard()
+        return run_interactive_wizard(subnet=args.subnet or None, no_scan=args.no_scan)
 
     if args.self_test:
         return run_self_test()
@@ -2307,9 +2770,19 @@ def main(argv=None):
     target_ip = args.ip
     arp_mac_text = ""
     if not target_ip:
-        found = discover_r1_ips()
+        try:
+            found = discover_r1_ips(subnet=args.subnet or None, allow_scan=not args.no_scan)
+        except ValueError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 2
         if not found:
-            print("ERROR: No Phicomm R1 found on LAN. Pass --ip <R1_LAN_IP>.", file=sys.stderr)
+            hint = " (remove --no-scan or pass --subnet <CIDR> / --ip <R1_LAN_IP>)" if args.no_scan else " Pass --ip <R1_LAN_IP> (or --subnet <CIDR>)."
+            print(f"ERROR: No Phicomm R1 found on LAN.{hint}", file=sys.stderr)
+            return 2
+        if len(found) > 1:
+            print("ERROR: Multiple Phicomm R1 speakers found on LAN; pass --ip <R1_LAN_IP> to pick one:", file=sys.stderr)
+            for cand_ip, cand_mac in found:
+                print(f"  - {cand_ip} (MAC {cand_mac})", file=sys.stderr)
             return 2
         target_ip = found[0][0]
         arp_mac_text = found[0][1]
@@ -2909,6 +3382,28 @@ def run_self_test():
         assert _is_private_ipv4("172.31.9.9") and _is_private_ipv4("192.168.1.1")
         assert not _is_private_ipv4("172.32.1.1") and not _is_private_ipv4("11.0.0.1")
     check("LAN IP picker (device-subnet route match, fake-range safe)", t_pick_lan_ip)
+
+    # 9. Cold-ARP subnet filtering & R1 fingerprint verification (offline)
+    def t_cold_arp_discovery():
+        ifaces = [
+            ("lo0", "127.0.0.1"),
+            ("utun3", "198.18.0.1"),
+            ("utun4", "100.88.12.5"),
+            ("docker0", "172.17.0.1"),
+            ("bridge100", "192.168.64.1"),
+            ("en0", "192.168.10.25"),
+        ]
+        assert select_scan_subnets(ifaces, default_ip="192.168.10.25") == ["192.168.10"]
+        assert select_scan_subnets(ifaces, explicit_subnet="10.0.5.0/24") == ["10.0.5"]
+        for bad in ("198.18.0.0/24", "100.64.1.0/24", "127.0.0.0/24", "8.8.8.0/24", "192.168.0.0/16"):
+            try:
+                normalize_scan_subnet_prefix(bad)
+                assert False, f"should reject {bad}"
+            except ValueError:
+                pass
+        assert is_phicomm_r1_fingerprint("R1", "Phicomm", "22", "98:bb:99:11:22:33")
+        assert not is_phicomm_r1_fingerprint("Pixel 7", "Google", "34", "aa:bb:cc:11:22:33")
+    check("cold-ARP subnet filter & R1 fingerprint", t_cold_arp_discovery)
 
     print()
     if failures:

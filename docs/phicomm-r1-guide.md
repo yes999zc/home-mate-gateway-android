@@ -48,7 +48,7 @@ Check these 4 items first to avoid 95% of setup snags:
 - **macOS**: Right-click **`install_r1_macos.command`** → **Open** (Control-click → Open if Gatekeeper warns on first run)
 - **Terminal Interactive Wizard**: Run `python3 provision_r1.py --wizard` inside the extracted folder
 
-> **Auto-discovery (`--discover`) found nothing?** `--discover` inspects your local ARP table, which may be empty for a freshly connected speaker. Check your home router's connected-devices list for `phicomm` / `R1` / `android` and enter that LAN IP directly.
+> **Auto-discovery (`--discover`) & Cold-ARP fallback**: `--discover` first checks your local ARP cache; if cold/empty, it automatically runs a bounded concurrent TCP `:5555` probe across valid local LAN `/24` subnets (skipping loopback, Docker/VM bridges, Tailscale `100.64.0.0/10`, and Clash TUN `198.18.0.0/15`) and verifies R1 identity via ADB before connecting. You can also pass `--subnet <CIDR>` to restrict the scan, `--no-scan` for ARP-only mode, or enter the R1 IP from your router's client list directly via `--ip`.
 
 The wizard discovers your R1 over LAN, asks whether you want **Standalone All-in-One Mode (No NAS)** or **Existing LAN/NAS Core**, automatically downloads the latest signed GitHub Release APKs with `SHA256SUMS.txt` verification (supporting optional `--mirror-prefix`), and completes 1-second ADB bootstrap + pure-HTTP installation automatically.
 
