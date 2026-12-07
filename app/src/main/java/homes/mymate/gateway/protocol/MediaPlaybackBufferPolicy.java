@@ -22,13 +22,14 @@ public final class MediaPlaybackBufferPolicy {
     public static final int MEDIA_UNDERRUN_LOW_WATER_MS = 40;
 
     // Low-latency LAN headless speaker profile (RFC1918 LAN / loopback, e.g. Phicomm R1):
-    // slashes AudioTrack ring & prebuffer so local retreat/barge-in stops audio in < 80ms
-    // while keeping ample jitter margin for LAN Wi-Fi streaming.
-    public static final int LAN_MEDIA_BUFFER_MS = 360;
+    // stop()/barge-in actively calls pause()+flush() for <80ms cut latency regardless of ring
+    // size, so keep a 720ms AudioTrack ring and 500ms/1100ms underrun rebuffer window strictly
+    // above upstream live-radio (~490ms) packet bursts to break underrun oscillation loops.
+    public static final int LAN_MEDIA_BUFFER_MS = 720;
     public static final int LAN_MEDIA_PREBUFFER_MS = 160;
     public static final int LAN_MEDIA_PREBUFFER_MAX_WAIT_MS = 320;
-    public static final int LAN_MEDIA_REBUFFER_MS = 140;
-    public static final int LAN_MEDIA_REBUFFER_MAX_WAIT_MS = 300;
+    public static final int LAN_MEDIA_REBUFFER_MS = 500;
+    public static final int LAN_MEDIA_REBUFFER_MAX_WAIT_MS = 1100;
 
     private MediaPlaybackBufferPolicy() {
     }

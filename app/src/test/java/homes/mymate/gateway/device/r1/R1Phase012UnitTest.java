@@ -125,7 +125,8 @@ public final class R1Phase012UnitTest {
         int stdBuf = MediaPlaybackBufferPolicy.computeAudioTrackBufferBytes(true, 44100, 2, 14144, false);
         int lanBuf = MediaPlaybackBufferPolicy.computeAudioTrackBufferBytes(true, 44100, 2, 14144, true);
         assertEquals(176400, stdBuf, "standard 1000ms buffer unchanged");
-        assertTrue(lanBuf < stdBuf / 2, "LAN low-latency buffer must be < half of 1000ms standard, got " + lanBuf);
+        assertEquals(127008, lanBuf, "LAN buffer must be 720ms (127008B @ 44.1kHz stereo) for live radio jitter headroom");
+        assertTrue(lanBuf < stdBuf, "LAN buffer must remain smaller than standard 1000ms WAN ring");
         assertEquals(0, lanBuf % 4, "LAN buffer must be stereo frame-aligned");
 
         int stdPre = MediaPlaybackBufferPolicy.computeMediaPrebufferBytes(44100, 2, false);
@@ -135,6 +136,10 @@ public final class R1Phase012UnitTest {
                 "LAN prebuffer max wait should flush at 320ms");
         assertTrue(!MediaPlaybackBufferPolicy.shouldFlushMediaPrebuffer(100, 999999, false, 320, false),
                 "standard prebuffer max wait stays 850ms");
+        assertTrue(!MediaPlaybackBufferPolicy.shouldFlushMediaRebuffer(100, 999999, false, 500, true),
+                "LAN rebuffer must wait beyond 490ms radio packet interval");
+        assertTrue(MediaPlaybackBufferPolicy.shouldFlushMediaRebuffer(100, 999999, false, 1100, true),
+                "LAN rebuffer max wait must flush at 1100ms");
     }
 
     private static void testPhase1R1LightingMathAndPresets() {

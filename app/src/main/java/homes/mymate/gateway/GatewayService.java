@@ -7,11 +7,13 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.wifi.WifiManager;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Handler;
@@ -451,6 +453,7 @@ public final class GatewayService extends Service {
     private volatile boolean pendingCoreRoomSync = false;
     private MediaSessionController mediaSessionController;
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     private ConnectivityManager.NetworkCallback networkCallback;
 
     private volatile boolean serviceRunning = false;
@@ -3921,12 +3924,26 @@ public final class GatewayService extends Service {
         return builder.build();
     }
 
+    @SuppressWarnings("deprecation")
     private void acquireWakeLock() {
         try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-            if (pm != null) {
+            if (pm != null && wakeLock == null) {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HomeMateGateway:VoiceLoop");
+                wakeLock.setReferenceCounted(false);
                 wakeLock.acquire();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Context appCtx = getApplicationContext();
+            WifiManager wm = appCtx != null
+                    ? (WifiManager) appCtx.getSystemService(Context.WIFI_SERVICE)
+                    : null;
+            if (wm != null && wifiLock == null) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "HomeMateGateway:WifiPerf");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
             }
         } catch (Throwable ignored) {
         }
@@ -3938,6 +3955,16 @@ public final class GatewayService extends Service {
                 wakeLock.release();
             }
         } catch (Throwable ignored) {
+        } finally {
+            wakeLock = null;
+        }
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            wifiLock = null;
         }
     }
 }

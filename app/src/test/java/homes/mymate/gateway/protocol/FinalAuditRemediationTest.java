@@ -542,7 +542,7 @@ public final class FinalAuditRemediationTest {
                 "EN settings_sw_aec must say PBFDAF, got: " + enAec);
 
         // Version bump check
-        assertEquals("2.6.3", NorthboundSession.GATEWAY_VERSION, "GATEWAY_VERSION must be 2.6.3");
+        assertEquals("2.6.4", NorthboundSession.GATEWAY_VERSION, "GATEWAY_VERSION must be 2.6.4");
     }
 
     private static CoreApiClient.CoreSnapshot makeSnap(List<CoreApiClient.ChatEntry> transcript) {

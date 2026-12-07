@@ -43,9 +43,10 @@ public final class V2312ScanAndMediaBufferTest {
         testMediaMidStreamRebufferPolicy();
         testPlaybackStreamDriverBehavioralMidStreamRebufferAndStop();
         testPlaybackStreamDriverInjectedMonotonicClockAndNegativeBase();
+        testLowLatencyLanRebufferPolicyAndDriverBehavior();
         testKwsRetreatDefaultAndConfigApplyRaceGuard();
         testGatewayVersion2315();
-        System.out.println("PASS: All 8 V2312ScanAndMediaBufferTest suites passed.");
+        System.out.println("PASS: All 9 V2312ScanAndMediaBufferTest suites passed.");
     }
 
     private static void testProbeHostFastFailAndLegacy404Fallback() throws Exception {
@@ -1183,10 +1184,115 @@ public final class V2312ScanAndMediaBufferTest {
         f.delete();
     }
 
+    private static void testLowLatencyLanRebufferPolicyAndDriverBehavior() throws Exception {
+        // 1. P1-4 lowLatencyLan constants & invariants (strictly > 490ms NAS radio burst interval)
+        assertEquals(720, MediaPlaybackBufferPolicy.LAN_MEDIA_BUFFER_MS, "LAN_MEDIA_BUFFER_MS must be 720");
+        assertEquals(160, MediaPlaybackBufferPolicy.LAN_MEDIA_PREBUFFER_MS, "LAN_MEDIA_PREBUFFER_MS must be 160");
+        assertEquals(320, MediaPlaybackBufferPolicy.LAN_MEDIA_PREBUFFER_MAX_WAIT_MS,
+                "LAN_MEDIA_PREBUFFER_MAX_WAIT_MS must be 320");
+        assertEquals(500, MediaPlaybackBufferPolicy.LAN_MEDIA_REBUFFER_MS, "LAN_MEDIA_REBUFFER_MS must be 500");
+        assertEquals(1100, MediaPlaybackBufferPolicy.LAN_MEDIA_REBUFFER_MAX_WAIT_MS,
+                "LAN_MEDIA_REBUFFER_MAX_WAIT_MS must be 1100");
+        assertTrue(MediaPlaybackBufferPolicy.LAN_MEDIA_REBUFFER_MS < MediaPlaybackBufferPolicy.LAN_MEDIA_BUFFER_MS,
+                "LAN rebuffer target must fit inside LAN AudioTrack ring buffer");
+        assertTrue(MediaPlaybackBufferPolicy.LAN_MEDIA_REBUFFER_MAX_WAIT_MS > 490,
+                "LAN rebuffer max wait must strictly exceed 490ms radio burst interval");
+
+        int[] rates = new int[]{22050, 24000, 44100, 48000};
+        for (int rate : rates) {
+            int frameBytes = 2;
+            int lanRing = MediaPlaybackBufferPolicy.computeAudioTrackBufferBytes(true, rate, 1, 1024, true);
+            int lanPre = MediaPlaybackBufferPolicy.computeMediaPrebufferBytes(rate, 1, true);
+            int lanRebuf = MediaPlaybackBufferPolicy.computeMediaRebufferBytes(rate, 1, true);
+            int expectedRing = (int) (((long) rate * frameBytes * 720L) / 1000L);
+            expectedRing = ((expectedRing + frameBytes - 1) / frameBytes) * frameBytes;
+            int expectedRebuf = (int) (((long) rate * frameBytes * 500L) / 1000L);
+            expectedRebuf = ((expectedRebuf + frameBytes - 1) / frameBytes) * frameBytes;
+            assertEquals(expectedRing, lanRing, "LAN media buffer must be 720ms for " + rate + "Hz");
+            assertEquals(expectedRebuf, lanRebuf, "LAN media rebuffer must be 500ms for " + rate + "Hz");
+            assertTrue(lanPre < lanRing && lanRebuf < lanRing,
+                    "LAN prebuffer and rebuffer targets must fit inside 720ms ring for " + rate + "Hz");
+        }
+
+        // 2. Policy threshold: at 490ms elapsed with partial chunk (<500ms target), MUST NOT prematurely flush!
+        long lanRebuf22k = MediaPlaybackBufferPolicy.computeMediaRebufferBytes(22050, 1, true);
+        assertEquals(22050L, lanRebuf22k, "22.05kHz mono 500ms rebuffer must be 22050B");
+        assertTrue(!MediaPlaybackBufferPolicy.shouldFlushMediaRebuffer(4410L, lanRebuf22k, false, 490L, true),
+                "Partial LAN rebuffer chunk at 490ms MUST NOT prematurely flush");
+        assertTrue(!MediaPlaybackBufferPolicy.shouldFlushMediaRebuffer(4410L, lanRebuf22k, false, 1099L, true),
+                "Partial LAN rebuffer chunk at 1099ms MUST wait for 1100ms cap");
+        assertTrue(MediaPlaybackBufferPolicy.shouldFlushMediaRebuffer(4410L, lanRebuf22k, false, 1100L, true),
+                "Partial LAN rebuffer chunk at 1100ms MUST flush");
+        assertTrue(MediaPlaybackBufferPolicy.shouldFlushMediaRebuffer(lanRebuf22k, lanRebuf22k, false, 200L, true),
+                "Full 500ms LAN rebuffer chunk MUST flush immediately");
+
+        // 3. Behavioral PlaybackStreamDriver check: lowLatencyLan=true holds across a 500ms pause gap
+        //    and still performs immediate pause()+flush() on stopAndMeasure().
+        final FakeTrackHandle track = new FakeTrackHandle();
+        final RecordingWriterCallbacks cb = new RecordingWriterCallbacks();
+        final PlaybackStreamDriver.StreamState state = new PlaybackStreamDriver.StreamState(
+                "lan-radio-p14", "media", true, true, 22050, 1, 64, track);
+        final CountDownLatch initialPlayLatch = new CountDownLatch(1);
+        final CountDownLatch rebufferPauseLatch = new CountDownLatch(1);
+        final CountDownLatch resumedPlayLatch = new CountDownLatch(2);
+        track.onPlayHook = new Runnable() {
+            @Override
+            public void run() {
+                initialPlayLatch.countDown();
+                resumedPlayLatch.countDown();
+            }
+        };
+        track.onPauseHook = new Runnable() {
+            @Override
+            public void run() {
+                rebufferPauseLatch.countDown();
+            }
+        };
+        Thread wt = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                PlaybackStreamDriver.runWriterLoop(state, cb);
+            }
+        }, "test-driver-lan-p14");
+        state.writerThread = wt;
+        wt.start();
+
+        // Initial 160ms prebuffer @ 22.05kHz mono (7056B)
+        int lanPreBytes = MediaPlaybackBufferPolicy.computeMediaPrebufferBytes(22050, 1, true);
+        state.chunkQueue.offer(new byte[lanPreBytes]);
+        assertTrue(initialPlayLatch.await(1500L, TimeUnit.MILLISECONDS), "LAN initial play() must trigger");
+        long deadline = System.currentTimeMillis() + 1000L;
+        while (track.writtenBytes.get() < lanPreBytes && System.currentTimeMillis() < deadline) {
+            Thread.sleep(5L);
+        }
+
+        // Drain HW head -> enter mid-stream rebuffer
+        track.headPosition.set(lanPreBytes / 2);
+        assertTrue(rebufferPauseLatch.await(1500L, TimeUnit.MILLISECONDS), "LAN underrun must pause for rebuffer");
+
+        // Feed 250ms (11026B < 500ms target) and wait 380ms (> old 300ms cap): MUST still be paused!
+        state.chunkQueue.offer(new byte[11026]);
+        Thread.sleep(380L);
+        assertEquals(1, track.playCount.get(),
+                "LAN rebuffer must NOT prematurely flush at 380ms (old 300ms bug)");
+
+        // Feed another 250ms -> reaches 500ms target -> resumes cleanly!
+        state.chunkQueue.offer(new byte[11026]);
+        assertTrue(resumedPlayLatch.await(1500L, TimeUnit.MILLISECONDS),
+                "Reaching 500ms LAN rebuffer target must resume play()");
+        assertEquals(0, track.flushCount.get(), "Rebuffer resume must NOT flush");
+
+        // Immediate stop/barge-in MUST still call pause()+flush() with zero deadlock!
+        PlaybackStreamDriver.stopAndMeasure(state);
+        wt.join(1500L);
+        assertTrue(!wt.isAlive(), "LAN writer thread must exit immediately on stopAndMeasure()");
+        assertTrue(track.flushCount.get() >= 1, "stopAndMeasure() must preserve active pause()+flush() low stop latency");
+    }
+
     private static void testGatewayVersion2315() {
         // Historical method name; the assertion tracks the CURRENT shipped gateway version.
-        assertEquals("2.6.3", NorthboundSession.GATEWAY_VERSION, "GATEWAY_VERSION must be 2.6.3");
-        assertTrue(NorthboundSession.GATEWAY_NAME.contains("2.6.3"), "GATEWAY_NAME must include 2.6.3");
+        assertEquals("2.6.4", NorthboundSession.GATEWAY_VERSION, "GATEWAY_VERSION must be 2.6.4");
+        assertTrue(NorthboundSession.GATEWAY_NAME.contains("2.6.4"), "GATEWAY_NAME must include 2.6.4");
     }
 
     private static void assertTrue(boolean cond, String msg) {
