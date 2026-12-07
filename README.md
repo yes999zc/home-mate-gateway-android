@@ -9,7 +9,7 @@
     <a href="https://harness.fan">Official Website (harness.fan)</a>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/Release-v2.6.2_(R1_Installer_%2B_Monotonic_Clock)-E5A952?style=flat-square" alt="Release v2.6.2" />
+    <img src="https://img.shields.io/badge/Release-v2.6.3_(R1_Installer_%2B_Monotonic_Clock)-E5A952?style=flat-square" alt="Release v2.6.3" />
     <img src="https://img.shields.io/badge/Android-5.0_(API_21)_~_16-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 5-16" />
     <img src="https://img.shields.io/badge/Protocol-Northbound_v2-2563EB?style=flat-square" alt="Northbound v2" />
     <img src="https://img.shields.io/badge/KWS-Offline_Sherpa--ONNX_JNI-1f6b45?style=flat-square" alt="Offline KWS" />
@@ -38,18 +38,18 @@ This repository is the **Universal Adaptive Android Client & Voice Gateway** in 
 
 | Repository | Latest | Role | Relationship |
 | :--- | :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.6.2`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.2) | Sovereign Core Brain (`hm-core` + Vue 3 Console + Master Brain + prebuilt standalone Android Core APKs) | **Required prerequisite**: run Docker Core on NAS/PC, or install the prebuilt companion Core APK on-device for zero-NAS standalone |
-| **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.3.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.1) | Unified Linux hardware gateway (Echo Dot 2 + Xiaomi LX06 256 MB / 128 MB) | Peer hardware speakers managed together in the Android Whole-House tab |
-| **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.1.2`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.2) | Clean ESP-IDF 6.1 multi-board ESP32-S3 gateway (CHD 3.5" / CubeBox 1.54" / Headless) | Peer ESP32-S3 desktop terminals with WakeNet9, Full-Duplex S2S & `DisplayImage` |
-| **`yes999zc/home-mate-gateway-android`** *(this repo)* | [`v2.6.2`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.2) | Universal adaptive zero-dependency Android APK with **Xiao Rui Pixel Pet**, **zero-compile Phicomm R1 Installer** & **Gateway Silero VAD** | Connects over private LAN or Tailscale as both a far-field voice endpoint and a multi-room controller |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.7.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.0) | Sovereign Core Brain (`hm-core` + Vue 3 Console + Master Brain + prebuilt standalone Android Core APKs) | **Required prerequisite**: run Docker Core on NAS/PC, or install the prebuilt companion Core APK on-device for zero-NAS standalone |
+| **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.3.2`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.2) | Unified Linux hardware gateway (Echo Dot 2 + Xiaomi LX06 256 MB / 128 MB) | Peer hardware speakers managed together in the Android Whole-House tab |
+| **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.2.0`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.2.0) | Clean ESP-IDF 6.1 multi-board ESP32-S3 gateway (CHD 3.5" / CubeBox 1.54" / Headless) | Peer ESP32-S3 desktop terminals with WakeNet9, Full-Duplex S2S & `DisplayImage` |
+| **`yes999zc/home-mate-gateway-android`** *(this repo)* | [`v2.6.3`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.3) | Universal adaptive zero-dependency Android APK with **Xiao Rui Pixel Pet**, **zero-compile Phicomm R1 Installer** & **Gateway Silero VAD** | Connects over private LAN or Tailscale as both a far-field voice endpoint and a multi-room controller |
 
 ### Phicomm R1 Smart Speaker Support (Zero-Disassembly · Zero-Compile Installer)
 - Built directly into the universal APK via the isolated `device/r1/` adaptive module (zero overhead on standard Android phones/tablets).
 - Single-thread RK3229 KWS (~22% idle CPU), 15 s 32-bit reload timeout, tightened pre-AGC quiet-floor gating, and LAN low-latency playback buffer.
 - Reuses stock `msgcenter` ambient & audio-reactive music lighting, stock DSP sound effect, 5-band Harman EQ presets, top physical button shortcuts, and stock `EchoService` **Bluetooth A2DP Sink + DLNA + AirPlay** with voice audio-focus coordination.
-- **Beginner One-Click Installer**: download & extract **[`HomeMate-R1-Installer-v2.6.2.zip`](https://github.com/yes999zc/home-mate-gateway-android/releases/latest)**, double-click `install_r1_windows.bat` (Windows) or `install_r1_macos.command` (macOS) to auto-download signed Core + Gateway APKs — see **[Phicomm R1 Guide](docs/phicomm-r1-guide.md)** / **[Chinese Guide](docs/phicomm-r1-guide.zh-CN.md)**.
+- **Beginner One-Click Installer**: download & extract **[`HomeMate-R1-Installer-v2.6.3.zip`](https://github.com/yes999zc/home-mate-gateway-android/releases/latest)**, double-click `install_r1_windows.bat` (Windows) or `install_r1_macos.command` (macOS) to auto-download signed Core + Gateway APKs — see **[Phicomm R1 Guide](docs/phicomm-r1-guide.md)** / **[Chinese Guide](docs/phicomm-r1-guide.zh-CN.md)**.
 
-### R1 Voice Front-End, Monotonic Clock & Gateway Silero VAD (`v2.6.2`)
+### R1 Voice Front-End, Monotonic Clock & Gateway Silero VAD (`v2.6.3`)
 - **Per-Class Keyword Handling (v0.33)**: Core-deployed shortcut words (pause / continue / next / stop) forward as class-tagged keyword facts **without opening a wake window** — no `listening`, no external-player pause, no preroll flush; real wake words keep the classic path (older Cores without the intents map keep optimistic wake, auto-reverted after 2.5 s when no answer arrives).
 - **Retreat Self-Hear Guard**: the two-veto retreat rule (near-end dominance + measured-and-locked canceller trust) gates local exits; a vetoed retreat is forwarded with the TRUE `self_heard` verdict plus a `PlaybackOverlap` descriptor (`play_id` + same-capture-clock interval), making Core's `self_heard_retreat_overlap` veto reachable on this link for the first time.
 - **Block-Aligned Gateway VAD (`gateway_vad`)**: pinned Silero model (sha256-verified before use) tags every 80 ms uplink block with its OWN `vad_speech` verdict computed before the uplink gate, so flushed preroll never inherits a newer decision. Default `triggered` mode = inference only while a voice turn is open (idle CPU unchanged); `reduced` / `continuous` sit behind `gateway_vad_mode` with a >60 ms watchdog, and are also flippable at provision time via `tools/provision_r1.py --gateway-vad on|off --gateway-vad-mode triggered|reduced|continuous` (applied state read back and verified).
@@ -103,12 +103,12 @@ All three variants share the exact same UI, protocol logic, and signing certific
 
 | Variant | Size | Bundled Native Engine | Best For |
 | :--- | :--- | :--- | :--- |
-| **[`full-arm64` (`v2.6.2`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.2/HomeMate-Gateway-v2.6.2-full-arm64.apk)** | **~15 MB** | `arm64-v8a` `libsherpa-onnx-jni.so` + offline KWS model + **Xiao Rui Pixel Pet** | **Modern 64-bit Android phones & tablets (Recommended)** — full hands-free offline wake word & Xiao Rui Pet, smallest full package |
-| **[`universal` (`hm.apk`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.2/HomeMate-Gateway-v2.6.2-universal.apk)** | **~23 MB** | Both **`arm64-v8a` + `armeabi-v7a`** JNI libraries + offline KWS model + **Xiao Rui Pixel Pet** | **32-bit 86 wall panels, older Android displays/tablets, Phicomm R1, or when unsure of CPU architecture** |
-| **[`slim` (`v2.6.2`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.2/HomeMate-Gateway-v2.6.2-slim.apk)** | **~395 KB** | Pure Java/DEX only (no offline KWS library, model, or pet sprite pack) | **Ultra-lightweight remote controller** — whole-house switching, text chat, tap-to-talk & settings on storage-constrained devices |
-| **[`HomeMate-R1-Installer-v2.6.2.zip`](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.2/HomeMate-R1-Installer-v2.6.2.zip)** | **~58 KB** | Windows `.bat` + macOS `.command` + `provision_r1.py` + `hm-dl.dex` + Quickstart | **Phicomm R1 beginner one-click bundle** — unzip & double-click to auto-download signed Core + Gateway APKs, no `git clone` |
+| **[`full-arm64` (`v2.6.3`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.3/HomeMate-Gateway-v2.6.3-full-arm64.apk)** | **~15 MB** | `arm64-v8a` `libsherpa-onnx-jni.so` + offline KWS model + **Xiao Rui Pixel Pet** | **Modern 64-bit Android phones & tablets (Recommended)** — full hands-free offline wake word & Xiao Rui Pet, smallest full package |
+| **[`universal` (`hm.apk`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.3/HomeMate-Gateway-v2.6.3-universal.apk)** | **~23 MB** | Both **`arm64-v8a` + `armeabi-v7a`** JNI libraries + offline KWS model + **Xiao Rui Pixel Pet** | **32-bit 86 wall panels, older Android displays/tablets, Phicomm R1, or when unsure of CPU architecture** |
+| **[`slim` (`v2.6.3`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.3/HomeMate-Gateway-v2.6.3-slim.apk)** | **~395 KB** | Pure Java/DEX only (no offline KWS library, model, or pet sprite pack) | **Ultra-lightweight remote controller** — whole-house switching, text chat, tap-to-talk & settings on storage-constrained devices |
+| **[`HomeMate-R1-Installer-v2.6.3.zip`](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.3/HomeMate-R1-Installer-v2.6.3.zip)** | **~58 KB** | Windows `.bat` + macOS `.command` + `provision_r1.py` + `hm-dl.dex` + Quickstart | **Phicomm R1 beginner one-click bundle** — unzip & double-click to auto-download signed Core + Gateway APKs, no `git clone` |
 
-Checksums: [`SHA256SUMS.txt` (`v2.6.2`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.2/SHA256SUMS.txt).
+Checksums: [`SHA256SUMS.txt` (`v2.6.3`)](https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.3/SHA256SUMS.txt).
 
 ### 5-Step Phone / Tablet Quickstart (No PC Terminal Needed)
 
@@ -116,7 +116,7 @@ Checksums: [`SHA256SUMS.txt` (`v2.6.2`)](https://github.com/yes999zc/home-mate-g
 2. **Grant Key Permissions**: Grant **Microphone** on launch; for Xiao Rui floating pet & screen-off wake, also allow **Display over other apps** and disable **Battery Optimization** in App Settings.
 3. **Connect to Your Core Brain**:
    - **With NAS Docker Core**: Tap **Scan LAN Core** (UDP `:8933`) and paste your Bearer token from `http://<NAS_IP>:8930` (or enable `lan_gateway_exempt` in Security Settings).
-   - **No NAS (Spare Android All-in-One)**: Also install `HomeMate-Core-v0.6.2-android-universal.apk` from [Core Release `v0.6.2`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.2), open Core once, and point the Gateway App to `127.0.0.1:8932`.
+   - **No NAS (Spare Android All-in-One)**: Also install `HomeMate-Core-v0.7.0-android-universal.apk` from [Core Release `v0.7.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.0), open Core once, and point the Gateway App to `127.0.0.1:8932`.
 4. **Configure Voice Keys**: Open `http://<CORE_IP>:8930` and fill in LLM / ASR / TTS following [Core README Section 3.9](https://github.com/yes999zc/home-mate/blob/main/README.md#39-first-time-console-setup-llm-asr-tts-s2s-full-duplex--wake-word) until all tests turn green.
 5. **Test Live**: Once the status badge turns green, speak the default wake word (`你好小瑞`)!
 
@@ -158,9 +158,9 @@ Help me connect my Android device (phone / spare old phone / 86 wall panel / sma
 
 ### Prompt C (Phicomm R1) — Zero-Compile One-Click Installer & Web-OTA
 ```text
-Help me deploy Home Mate Android Gateway v2.6.2 (`https://github.com/yes999zc/home-mate-gateway-android`) onto my Phicomm R1 speaker (<R1_IP>, stock 3448 unrooted firmware with Wi-Fi ADB :5555 open by default once on 2.4 GHz Wi-Fi):
+Help me deploy Home Mate Android Gateway v2.6.3 (`https://github.com/yes999zc/home-mate-gateway-android`) onto my Phicomm R1 speaker (<R1_IP>, stock 3448 unrooted firmware with Wi-Fi ADB :5555 open by default once on 2.4 GHz Wi-Fi):
 
-1. Download and extract HomeMate-R1-Installer-v2.6.2.zip from Release v2.6.2; NEVER run foreground `adb install -r` or large `adb push` against stock R1 single-threaded `adbd`.
+1. Download and extract HomeMate-R1-Installer-v2.6.3.zip from Release v2.6.3; NEVER run foreground `adb install -r` or large `adb push` against stock R1 single-threaded `adbd`.
 2. Run the one-click wizard (Windows: double-click `install_r1_windows.bat` and allow Firewall; macOS: right-click -> Open `install_r1_macos.command`; or run `python3 provision_r1.py --ip <R1_IP> --device-id r1-study --core-host <127.0.0.1_or_NAS_IP> --room "Study" --auto-download`) which auto-downloads signed Core + Gateway APKs and verifies `SHA256SUMS.txt`.
 3. Verify `adb devices` has no lingering session after completion, confirm `r1-study` is online in `/api/v0/status` with `gateway_vad` and Web-OTA ready (`GET /api/v0/devices/r1-study/ota/status` reports `capable=true`), and note that future upgrades run over Web-OTA with zero ADB.
 ```

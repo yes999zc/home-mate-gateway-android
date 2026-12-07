@@ -34,10 +34,10 @@
 
 ## 第一步：下载并解压 R1 小白一键安装包（无需 `git clone`、无需编译）
 
-1. 打开 **[Android 网关最新 Release（`v2.6.2`）](https://github.com/yes999zc/home-mate-gateway-android/releases/latest)**，下载 **`HomeMate-R1-Installer-v2.6.2.zip`**（约 58 KB）。
+1. 打开 **[Android 网关最新 Release（`v2.6.3`）](https://github.com/yes999zc/home-mate-gateway-android/releases/latest)**，下载 **`HomeMate-R1-Installer-v2.6.3.zip`**（约 58 KB）。
 2. **完整解压整个压缩包**到一个普通目录（如桌面或下载目录）——**切勿只单独拖出 `.bat` 或 `provision_r1.py`**，脚本强依赖同目录的 `firstinstall/hm-dl.dex`。
 3. 两种部署架构任选（同一向导第 1 步即可切换）：
-   - **选 `[1]` 免 NAS 单机一体机（小白推荐）**：自动从 GitHub Releases 拉取预编译签名的 `HomeMate-Core-v0.6.2-android-armeabi-v7a.apk`（Core 主仓）与 `HomeMate-Gateway-v2.6.2-universal.apk`（本仓），全部跑在 R1 本机，无需 NAS/Docker。
+   - **选 `[1]` 免 NAS 单机一体机（小白推荐）**：自动从 GitHub Releases 拉取预编译签名的 `HomeMate-Core-v0.7.0-android-armeabi-v7a.apk`（Core 主仓）与 `HomeMate-Gateway-v2.6.3-universal.apk`（本仓），全部跑在 R1 本机，无需 NAS/Docker。
    - **选 `[2]` 连接家中 NAS Docker Core（分离模式）**：仅在 R1 安装网关 APK 并直连局域网 NAS `:8932`，适合已有 NAS 集中管理多房间设备的家庭。
 
 ## 第二步：一键装机与配对（双击向导 / 1 秒 ADB + 纯 HTTP 安装）
@@ -61,8 +61,8 @@ python3 provision_r1.py --ip <R1_LAN_IP> --auto-download --room "书房"
 # B. 单机一体化（使用本地已下载或自建的 APK，传入 --core-apk 时 --core-host 自动默认 127.0.0.1）
 python3 provision_r1.py \
   --ip <R1_LAN_IP> \
-  --core-apk HomeMate-Core-v0.6.2-android-armeabi-v7a.apk \
-  --gateway-apk HomeMate-Gateway-v2.6.2-universal.apk \
+  --core-apk HomeMate-Core-v0.7.0-android-armeabi-v7a.apk \
+  --gateway-apk HomeMate-Gateway-v2.6.3-universal.apk \
   --room "书房"
 
 # C. 连接局域网已有 NAS / Docker Core（分离模式，仅安装网关 APK）
@@ -114,7 +114,7 @@ python3 provision_r1.py --ip <R1_LAN_IP> --r1-control \
 
 ## 单机一体化模式（无需 NAS / Docker）
 
-如希望 R1 单机独立运行 `hm-core + Gateway`，解压 `HomeMate-R1-Installer-v2.6.2.zip` 后运行双击向导选 `[1] 免 NAS 单机一体机`，或执行 `python3 provision_r1.py --ip <R1_LAN_IP> --auto-download --room "书房"`。脚本会自动从 `yes999zc/home-mate` 拉取预编译签名的 **`HomeMate-Core-v0.6.2-android-armeabi-v7a.apk`** 与本仓网关 APK，默认将 `--core-host` 锁定为回环 `127.0.0.1` 并拉起 Core。完成后打开 `http://<R1_LAN_IP>:8930/` 按上方「第三步」完成配置即可零外部服务器独立运行。
+如希望 R1 单机独立运行 `hm-core + Gateway`，解压 `HomeMate-R1-Installer-v2.6.3.zip` 后运行双击向导选 `[1] 免 NAS 单机一体机`，或执行 `python3 provision_r1.py --ip <R1_LAN_IP> --auto-download --room "书房"`。脚本会自动从 `yes999zc/home-mate` 拉取预编译签名的 **`HomeMate-Core-v0.7.0-android-armeabi-v7a.apk`** 与本仓网关 APK，默认将 `--core-host` 锁定为回环 `127.0.0.1` 并拉起 Core。完成后打开 `http://<R1_LAN_IP>:8930/` 按上方「第三步」完成配置即可零外部服务器独立运行。
 
 ## 硬件 AEC 实测（开发者工具）
 

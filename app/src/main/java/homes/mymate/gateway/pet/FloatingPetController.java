@@ -176,7 +176,7 @@ public final class FloatingPetController {
                 return;
             }
             refreshVisualStateNow();
-            scheduleDirectiveExpiryIfNeeded(System.currentTimeMillis());
+            scheduleDirectiveExpiryIfNeeded(monotonicNowMs());
         }
     };
 
@@ -341,20 +341,24 @@ public final class FloatingPetController {
     }
 
     public void applyCoreDirective(final PetDirective directive) {
+        final long receiptWallNowMs = System.currentTimeMillis();
+        final long receiptMonoNowMs = monotonicNowMs();
+        final PetDirective anchored = PetDirective.reanchorToMonotonic(
+                directive, receiptWallNowMs, receiptMonoNowMs);
         runOnMain(new Runnable() {
             @Override
             public void run() {
-                activeCoreDirective = directive;
+                activeCoreDirective = anchored;
                 if (!enabled || !petWindowAttached || gesturePolicy.isHidden()) {
                     return;
                 }
-                long wallNow = System.currentTimeMillis();
-                if (directive != null && !directive.isExpired(wallNow)
-                        && !directive.bubbleText.isEmpty() && config.isFloatingPetBubbleEnabled()) {
-                    showBubbleInternal(directive.bubbleText, Math.min(6000L, Math.max(2500L, directive.ttlMs)));
+                long monoNow = monotonicNowMs();
+                if (anchored != null && !anchored.isExpired(monoNow)
+                        && !anchored.bubbleText.isEmpty() && config.isFloatingPetBubbleEnabled()) {
+                    showBubbleInternal(anchored.bubbleText, Math.min(6000L, Math.max(2500L, anchored.ttlMs)));
                 }
                 refreshVisualStateNow();
-                scheduleDirectiveExpiryIfNeeded(wallNow);
+                scheduleDirectiveExpiryIfNeeded(monoNow);
             }
         });
     }
@@ -418,7 +422,7 @@ public final class FloatingPetController {
                 positionPetImmediately();
             }
             refreshVisualStateNow();
-            scheduleDirectiveExpiryIfNeeded(System.currentTimeMillis());
+            scheduleDirectiveExpiryIfNeeded(monotonicNowMs());
             if (wasHidden && host != null) {
                 host.onTemporaryHideChanged(false);
             }
@@ -440,7 +444,7 @@ public final class FloatingPetController {
         }
         positionPetImmediately();
         refreshVisualStateNow();
-        scheduleDirectiveExpiryIfNeeded(System.currentTimeMillis());
+        scheduleDirectiveExpiryIfNeeded(monotonicNowMs());
         if (host != null) {
             host.onTemporaryHideChanged(false);
         }
@@ -677,13 +681,13 @@ public final class FloatingPetController {
                 }
                 case PAT: {
                     gesturePolicy.onPatDetected(now);
-                    long wallNow = System.currentTimeMillis();
+                    long monoNow = monotonicNowMs();
                     activeInteraction = new PetDirective(
-                            "happy", "pat", "", 2200L, 10, wallNow, PetDirective.SOURCE_INTERACTION);
+                            "happy", "pat", "", 2200L, 10, monoNow, PetDirective.SOURCE_INTERACTION);
                     animatePetToTargetPosition(true);
                     scheduleAutoPeekCheckIfNeeded();
                     refreshVisualStateNow();
-                    scheduleDirectiveExpiryIfNeeded(wallNow);
+                    scheduleDirectiveExpiryIfNeeded(monoNow);
                     break;
                 }
             }
@@ -712,11 +716,11 @@ public final class FloatingPetController {
         if (petSpriteView == null || !petWindowAttached) {
             return;
         }
-        long wallNow = System.currentTimeMillis();
-        if (activeInteraction != null && activeInteraction.isExpired(wallNow)) {
+        long monoNow = monotonicNowMs();
+        if (activeInteraction != null && activeInteraction.isExpired(monoNow)) {
             activeInteraction = null;
         }
-        if (activeCoreDirective != null && activeCoreDirective.isExpired(wallNow)) {
+        if (activeCoreDirective != null && activeCoreDirective.isExpired(monoNow)) {
             activeCoreDirective = null;
         }
         PetStateArbitrator.Result res = PetStateArbitrator.arbitrate(new PetStateArbitrator.Input(
@@ -729,7 +733,7 @@ public final class FloatingPetController {
                 gesturePolicy.isPeeking(),
                 activeInteraction,
                 activeCoreDirective,
-                wallNow));
+                monoNow));
 
         boolean isLeftEdge = gesturePolicy.getEdgeSide() == PetGesturePolicy.EdgeSide.LEFT;
         boolean flushPeek = (res.visualState == PetVisualState.PEEK);
@@ -744,12 +748,12 @@ public final class FloatingPetController {
         petSpriteView.setVisualState(res.visualState);
     }
 
-    private void scheduleDirectiveExpiryIfNeeded(long wallNowMs) {
+    private void scheduleDirectiveExpiryIfNeeded(long monoNowMs) {
         mainHandler.removeCallbacks(directiveExpiryRunnable);
         if (!enabled || !petWindowAttached) {
             return;
         }
-        long delayMs = PetDirective.nextExpiryDelayMs(activeInteraction, activeCoreDirective, wallNowMs);
+        long delayMs = PetDirective.nextExpiryDelayMs(activeInteraction, activeCoreDirective, monoNowMs);
         if (delayMs >= 0L) {
             mainHandler.postDelayed(directiveExpiryRunnable, Math.max(20L, delayMs + 20L));
         }
@@ -1313,6 +1317,10 @@ public final class FloatingPetController {
 
     private String tr(String key) {
         return I18n.t(config.getLanguage(), key);
+    }
+
+    private static long monotonicNowMs() {
+        return System.nanoTime() / 1_000_000L;
     }
 
     private int dp(int v) {

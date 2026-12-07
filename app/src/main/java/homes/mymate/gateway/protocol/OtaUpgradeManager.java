@@ -139,6 +139,7 @@ public final class OtaUpgradeManager {
     /** Stops any in-flight OTA work promptly (service destroy). */
     public void cancel() {
         this.cancelled = true;
+        worker.shutdownNow();
     }
 
     public boolean isCancelled() {
@@ -221,6 +222,9 @@ public final class OtaUpgradeManager {
      * chosen policy so Core can surface it).
      */
     public void onCommand(final String url, final String sha256Hex, final long versionCode) {
+        if (cancelled || worker.isShutdown()) {
+            return;
+        }
         if (!isValidCommand(url, sha256Hex, versionCode)) {
             emit(STAGE_FAILED, null, REASON_INVALID_COMMAND, versionCode);
             log("rejected invalid ota_upgrade command (url/sha256/version_code)");
@@ -232,6 +236,9 @@ public final class OtaUpgradeManager {
             return;
         }
         synchronized (lock) {
+            if (cancelled || worker.isShutdown()) {
+                return;
+            }
             if (!inFlight.compareAndSet(false, true)) {
                 log("ignored ota_upgrade for version_code=" + versionCode + ": racing in-flight OTA");
                 emit(STAGE_FAILED, null, REASON_BUSY, versionCode);
@@ -240,23 +247,27 @@ public final class OtaUpgradeManager {
         }
         final String sha = sha256Hex.trim().toLowerCase(Locale.US);
         final String urlTrimmed = url.trim();
-        worker.submit(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    runUpgrade(urlTrimmed, sha, versionCode);
-                } catch (Throwable t) {
-                    // The worker must never die: every path below already emits failed, but a
-                    // truly unexpected crash still has to release the in-flight guard.
-                    String cls = sanitizeUnexpectedClass(t);
-                    log("ota worker crashed: " + cls
-                            + (t.getMessage() != null ? (": " + t.getMessage()) : ""));
-                    emit(STAGE_FAILED, null, "install_failed:unexpected:" + cls, versionCode);
-                } finally {
-                    inFlight.set(false);
+        try {
+            worker.submit(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        runUpgrade(urlTrimmed, sha, versionCode);
+                    } catch (Throwable t) {
+                        // The worker must never die: every path below already emits failed, but a
+                        // truly unexpected crash still has to release the in-flight guard.
+                        String cls = sanitizeUnexpectedClass(t);
+                        log("ota worker crashed: " + cls
+                                + (t.getMessage() != null ? (": " + t.getMessage()) : ""));
+                        emit(STAGE_FAILED, null, "install_failed:unexpected:" + cls, versionCode);
+                    } finally {
+                        inFlight.set(false);
+                    }
                 }
-            }
-        });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            inFlight.set(false);
+        }
     }
 
     /**
@@ -265,19 +276,26 @@ public final class OtaUpgradeManager {
      * file is touched.
      */
     public void onServiceStarted() {
+        if (cancelled || worker.isShutdown()) {
+            return;
+        }
         startupResolving.set(true);
-        worker.submit(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    runStartupResolution();
-                } catch (Throwable t) {
-                    log("ota startup resolution crashed: " + t.getClass().getSimpleName());
-                } finally {
-                    startupResolving.set(false);
+        try {
+            worker.submit(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        runStartupResolution();
+                    } catch (Throwable t) {
+                        log("ota startup resolution crashed: " + t.getClass().getSimpleName());
+                    } finally {
+                        startupResolving.set(false);
+                    }
                 }
-            }
-        });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            startupResolving.set(false);
+        }
     }
 
     // ------------------------------------------------------------------ worker jobs
@@ -319,6 +337,10 @@ public final class OtaUpgradeManager {
             }
             return;
         } catch (IOException io) {
+            if (cancelled) {
+                log("ota cancelled by service destroy during download");
+                return;
+            }
             log("ota download transport failed: " + io.getMessage());
             emit(STAGE_FAILED, null, OtaDownloader.REASON_DOWNLOAD_FAILED, versionCode);
             return;

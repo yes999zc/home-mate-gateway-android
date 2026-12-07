@@ -34,10 +34,10 @@ Check these 4 items first to avoid 95% of setup snags:
 
 ## Step 1: Download & Extract the R1 One-Click Installer (No `git clone`, No Compiling)
 
-1. Open **[Android Gateway Latest Release (`v2.6.2`)](https://github.com/yes999zc/home-mate-gateway-android/releases/latest)** and download **`HomeMate-R1-Installer-v2.6.2.zip`** (~58 KB).
+1. Open **[Android Gateway Latest Release (`v2.6.3`)](https://github.com/yes999zc/home-mate-gateway-android/releases/latest)** and download **`HomeMate-R1-Installer-v2.6.3.zip`** (~58 KB).
 2. **Extract the entire ZIP** into a regular folder (e.g. Desktop or Downloads) — **do NOT copy only `.bat` or `provision_r1.py`**, because the script requires `firstinstall/hm-dl.dex` right beside it.
 3. Choose either architecture in Step 1 of the same wizard:
-   - **`[1]` Zero-NAS Standalone All-in-One (Recommended)**: Auto-downloads signed `HomeMate-Core-v0.6.2-android-armeabi-v7a.apk` (from `yes999zc/home-mate`) and `HomeMate-Gateway-v2.6.2-universal.apk` (this repo), running everything on the R1.
+   - **`[1]` Zero-NAS Standalone All-in-One (Recommended)**: Auto-downloads signed `HomeMate-Core-v0.7.0-android-armeabi-v7a.apk` (from `yes999zc/home-mate`) and `HomeMate-Gateway-v2.6.3-universal.apk` (this repo), running everything on the R1.
    - **`[2]` Pair to Existing NAS Docker Core (Split Mode)**: Installs only the gateway APK and points it at `<NAS_IP>:8932`.
 
 ## Step 2: One-Click Setup & Provisioning (Double-Click Wizard / 1-Second ADB + Pure-HTTP Installer)
@@ -61,8 +61,8 @@ python3 provision_r1.py --ip <R1_LAN_IP> --auto-download --room "Study"
 # B. Standalone All-in-One with local APKs (--core-host automatically defaults to 127.0.0.1 when --core-apk is given)
 python3 provision_r1.py \
   --ip <R1_LAN_IP> \
-  --core-apk HomeMate-Core-v0.6.2-android-armeabi-v7a.apk \
-  --gateway-apk HomeMate-Gateway-v2.6.2-universal.apk \
+  --core-apk HomeMate-Core-v0.7.0-android-armeabi-v7a.apk \
+  --gateway-apk HomeMate-Gateway-v2.6.3-universal.apk \
   --room "Study"
 
 # C. Connect to an existing LAN / NAS Docker Core (split mode — gateway APK only)
@@ -114,7 +114,7 @@ python3 provision_r1.py --ip <R1_LAN_IP> --r1-control \
 
 ## Standalone All-in-One Mode (No NAS / Docker Needed)
 
-To run both `hm-core` and the Android gateway directly on the Phicomm R1, extract `HomeMate-R1-Installer-v2.6.2.zip`, run the double-click wizard and choose `[1] Standalone All-in-One`, or run `python3 provision_r1.py --ip <R1_LAN_IP> --auto-download --room "Study"`. The tool automatically downloads signed **`HomeMate-Core-v0.6.2-android-armeabi-v7a.apk`** from `yes999zc/home-mate` and the gateway APK, locks `--core-host` to loopback `127.0.0.1`, and launches Core. Open `http://<R1_LAN_IP>:8930/` and complete Step 3 above.
+To run both `hm-core` and the Android gateway directly on the Phicomm R1, extract `HomeMate-R1-Installer-v2.6.3.zip`, run the double-click wizard and choose `[1] Standalone All-in-One`, or run `python3 provision_r1.py --ip <R1_LAN_IP> --auto-download --room "Study"`. The tool automatically downloads signed **`HomeMate-Core-v0.7.0-android-armeabi-v7a.apk`** from `yes999zc/home-mate` and the gateway APK, locks `--core-host` to loopback `127.0.0.1`, and launches Core. Open `http://<R1_LAN_IP>:8930/` and complete Step 3 above.
 
 ## Hardware AEC Measurement (Dev Tool)
 

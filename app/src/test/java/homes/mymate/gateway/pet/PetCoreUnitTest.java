@@ -528,6 +528,33 @@ public final class PetCoreUnitTest {
         List<PetGestureEvent> afterCancelTimeout = cancelRec.onTimeoutCheck(410L);
         assertEquals(1, afterCancelTimeout.size(), "resolves cleanly as single TAP");
         assertEquals(PetGestureEvent.Type.TAP, afterCancelTimeout.get(0).type, "single TAP after cancel");
+
+        // PetDirective.reanchorToMonotonic preserves remaining TTL across wall-clock jumps
+        long wallT0 = 1_796_000_000_000L;
+        long monoT0 = 25_000L;
+        PetDirective wallDir = new PetDirective("calm", "remind", "喝水", 4000L, 5, wallT0, PetDirective.SOURCE_CORE);
+        PetDirective reanchored = PetDirective.reanchorToMonotonic(wallDir, wallT0 + 500L, monoT0);
+        assertTrue(reanchored != null, "unexpired wall directive reanchors cleanly");
+        assertEquals(3500L, reanchored.remainingMs(monoT0), "remaining TTL preserved after 500ms elapsed");
+        assertTrue(!reanchored.isExpired(monoT0 + 3499L), "not expired before remaining TTL elapses");
+        assertTrue(reanchored.isExpired(monoT0 + 3500L), "expires at exact monotonic deadline");
+
+        // Wall-clock backward jump at receipt clamps elapsed to 0 instead of inflating TTL
+        PetDirective backJump = PetDirective.reanchorToMonotonic(wallDir, wallT0 - 3_600_000L, monoT0);
+        assertTrue(backJump != null, "backward wall-clock jump keeps directive active");
+        assertEquals(4000L, backJump.remainingMs(monoT0), "backward jump clamps elapsed to 0 (full 4000ms TTL)");
+
+        // Already-expired wall-clock directive returns null
+        assertTrue(PetDirective.reanchorToMonotonic(wallDir, wallT0 + 4000L, monoT0) == null,
+                "expired directive reanchors to null");
+        assertTrue(PetDirective.reanchorToMonotonic(null, wallT0, monoT0) == null,
+                "null directive reanchors to null");
+
+        // Already-monotonic directive keeps its monotonic anchor even if wall clock differs wildly
+        PetDirective monoDir = new PetDirective("happy", "pat", "", 2200L, 10, monoT0 - 200L, PetDirective.SOURCE_INTERACTION);
+        PetDirective monoKept = PetDirective.reanchorToMonotonic(monoDir, wallT0, monoT0);
+        assertTrue(monoKept != null, "already-monotonic directive kept");
+        assertEquals(2000L, monoKept.remainingMs(monoT0), "already-monotonic remaining TTL preserved");
     }
 
     private static String readFileUtf8(File file) throws Exception {

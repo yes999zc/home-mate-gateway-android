@@ -791,20 +791,52 @@ def test_cold_arp_discovery(mod):
     except Exception as e:
         record("cold-ARP scan propagates KeyboardInterrupt cleanly without hanging", False, str(e))
 
-    # 8. Multi-candidate handling: CLI fails closed asking for --ip; --wizard numbered picker selects #2
+    # 8. Multi-candidate & standalone --discover handling; --wizard numbered picker selects #2
+    import contextlib
+    import io
     orig_resolve = mod.resolve_adb_path
     orig_discover = mod.discover_r1_ips
+    orig_connect_adb = mod.connect_adb
+    orig_adb_shell = mod.adb_shell
+    orig_run_cmd = mod.run_cmd
     orig_main = mod.main
     orig_input = mod.input if hasattr(mod, "input") else None
     try:
+        adb_calls = []
         mod.resolve_adb_path = lambda override=None, environ=None: ("/usr/bin/adb", [])
+        mod.connect_adb = lambda ip: adb_calls.append(("connect_adb", ip)) or f"{ip}:5555"
+        mod.adb_shell = lambda *a, **kw: adb_calls.append(("adb_shell", a)) or ""
+        mod.run_cmd = lambda *a, **kw: adb_calls.append(("run_cmd", a)) or None
+
+        # 8a. Standalone --discover with 1 R1 prints it and returns 0 with zero ADB calls
+        mod.discover_r1_ips = lambda **kw: [("192.168.31.41", "98:bb:99:11:22:33")]
+        buf_one = io.StringIO()
+        with contextlib.redirect_stdout(buf_one):
+            rc_one = mod.main(["--discover"])
+        out_one = buf_one.getvalue()
+        record("CLI standalone --discover with 1 R1 exits 0 with zero ADB calls",
+               rc_one == 0 and adb_calls == []
+               and "192.168.31.41" in out_one and "98:bb:99:11:22:33" in out_one,
+               f"rc={rc_one} adb_calls={adb_calls} out={out_one!r}")
+
+        # 8b. Standalone --discover with >1 R1s prints all candidates and returns 0 with zero ADB calls
         mod.discover_r1_ips = lambda **kw: [
             ("192.168.31.41", "98:bb:99:11:22:33"),
             ("192.168.31.42", "c4:07:2f:44:55:66"),
         ]
-        rc_multi = mod.main(["--discover"])
-        record("CLI --discover with multiple R1 candidates fails closed asking for --ip",
-               rc_multi == 2, f"rc={rc_multi}")
+        buf_multi = io.StringIO()
+        with contextlib.redirect_stdout(buf_multi):
+            rc_standalone_multi = mod.main(["--discover"])
+        out_multi = buf_multi.getvalue()
+        record("CLI standalone --discover with multiple R1s exits 0 with zero ADB calls",
+               rc_standalone_multi == 0 and adb_calls == []
+               and "192.168.31.41" in out_multi and "192.168.31.42" in out_multi,
+               f"rc={rc_standalone_multi} adb_calls={adb_calls} out={out_multi!r}")
+
+        # 8c. Combined --discover + install/action flag with multiple R1s fails closed asking for --ip
+        rc_multi = mod.main(["--discover", "--core-host", "192.168.31.10"])
+        record("CLI --discover with --core-host and multiple R1 candidates fails closed asking for --ip",
+               rc_multi == 2 and adb_calls == [], f"rc={rc_multi} adb_calls={adb_calls}")
 
         # Interactive --wizard selects candidate [2] via numbered picker
         captured_argv = {}
@@ -822,11 +854,155 @@ def test_cold_arp_discovery(mod):
     finally:
         mod.resolve_adb_path = orig_resolve
         mod.discover_r1_ips = orig_discover
+        mod.connect_adb = orig_connect_adb
+        mod.adb_shell = orig_adb_shell
+        mod.run_cmd = orig_run_cmd
         mod.main = orig_main
         if orig_input is None and hasattr(mod, "input"):
             delattr(mod, "input")
         elif orig_input is not None:
             mod.input = orig_input
+
+
+def test_github_release_fetch_security(mod):
+    import io
+    import json
+    import urllib.error
+
+    apk_bytes = b"PK\x03\x04fake-universal-apk-payload" * 32
+    apk_sha = hashlib.sha256(apk_bytes).hexdigest()
+    asset_name = "HomeMate-Gateway-v2.6.2-universal.apk"
+    release_doc = {
+        "tag_name": "v2.6.2",
+        "assets": [
+            {
+                "name": asset_name,
+                "browser_download_url": f"https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.2/{asset_name}",
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/yes999zc/home-mate-gateway-android/releases/download/v2.6.2/SHA256SUMS.txt",
+            },
+        ],
+    }
+
+    class FakeResp:
+        def __init__(self, payload_bytes):
+            self._buf = io.BytesIO(payload_bytes)
+            self.headers = {"Content-Length": str(len(payload_bytes))}
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    orig_urlopen = mod.urllib.request.urlopen
+    orig_gh_token = os.environ.get("GITHUB_TOKEN")
+    orig_gh_tok2 = os.environ.get("GH_TOKEN")
+    try:
+        os.environ["GITHUB_TOKEN"] = "ghp_test_secret_token_never_leak"
+        os.environ.pop("GH_TOKEN", None)
+
+        # 1. --mirror-prefix + GITHUB_TOKEN sends NO Authorization header to sums_url (or apk url)
+        seen = []
+        sums_body = f"{apk_sha}  {asset_name}\n".encode("utf-8")
+
+        def mock_urlopen_ok(req, timeout=30):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            hdrs = {k.lower(): v for k, v in req.header_items()} if hasattr(req, "header_items") else {}
+            seen.append((url, hdrs))
+            if url == "https://api.github.com/repos/yes999zc/home-mate-gateway-android/releases/latest":
+                return FakeResp(json.dumps(release_doc).encode("utf-8"))
+            if url.endswith("/SHA256SUMS.txt"):
+                return FakeResp(sums_body)
+            if url.endswith("/" + asset_name):
+                return FakeResp(apk_bytes)
+            raise AssertionError(f"unexpected url: {url}")
+
+        mod.urllib.request.urlopen = mock_urlopen_ok
+        with tempfile.TemporaryDirectory() as td:
+            out_apk = mod.fetch_latest_github_release_apk(
+                "yes999zc/home-mate-gateway-android",
+                mod.GATEWAY_APK_ASSET_RE,
+                cache_dir=td,
+                mirror_prefix="https://mirror.example.test/",
+            )
+            api_req = [h for u, h in seen if u.startswith("https://api.github.com/")]
+            sums_req = [(u, h) for u, h in seen if u.endswith("/SHA256SUMS.txt")]
+            apk_req = [(u, h) for u, h in seen if u.endswith("/" + asset_name)]
+            ok_mirror = (
+                len(api_req) == 1
+                and api_req[0].get("authorization") == "Bearer ghp_test_secret_token_never_leak"
+                and len(sums_req) == 1
+                and sums_req[0][0].startswith("https://mirror.example.test/https://github.com/")
+                and "authorization" not in sums_req[0][1]
+                and len(apk_req) == 1
+                and apk_req[0][0].startswith("https://mirror.example.test/https://github.com/")
+                and "authorization" not in apk_req[0][1]
+                and os.path.isfile(out_apk)
+            )
+            record("fetch_latest_github_release_apk omits Authorization on mirrored sums_url & APK download",
+                   ok_mirror, f"seen={seen}")
+
+        # 2a. SHA256SUMS.txt fetch failure fails closed (RuntimeError)
+        def mock_urlopen_sums_fail(req, timeout=30):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.startswith("https://api.github.com/"):
+                return FakeResp(json.dumps(release_doc).encode("utf-8"))
+            if url.endswith("/SHA256SUMS.txt"):
+                raise urllib.error.URLError("sums unreachable")
+            raise AssertionError(f"must not download APK when SHA256SUMS fetch fails: {url}")
+
+        mod.urllib.request.urlopen = mock_urlopen_sums_fail
+        with tempfile.TemporaryDirectory() as td:
+            sums_failed_closed = False
+            try:
+                mod.fetch_latest_github_release_apk(
+                    "yes999zc/home-mate-gateway-android",
+                    mod.GATEWAY_APK_ASSET_RE,
+                    cache_dir=td,
+                )
+            except RuntimeError:
+                sums_failed_closed = True
+            record("fetch_latest_github_release_apk fails closed when SHA256SUMS.txt fetch fails",
+                   sums_failed_closed)
+
+        # 2b. SHA256SUMS.txt missing target asset entry fails closed (RuntimeError)
+        def mock_urlopen_sums_missing_entry(req, timeout=30):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.startswith("https://api.github.com/"):
+                return FakeResp(json.dumps(release_doc).encode("utf-8"))
+            if url.endswith("/SHA256SUMS.txt"):
+                return FakeResp(f"{apk_sha}  SomeOtherFile.apk\n".encode("utf-8"))
+            raise AssertionError(f"must not download APK when SHA256SUMS lacks entry: {url}")
+
+        mod.urllib.request.urlopen = mock_urlopen_sums_missing_entry
+        with tempfile.TemporaryDirectory() as td:
+            missing_failed_closed = False
+            try:
+                mod.fetch_latest_github_release_apk(
+                    "yes999zc/home-mate-gateway-android",
+                    mod.GATEWAY_APK_ASSET_RE,
+                    cache_dir=td,
+                )
+            except RuntimeError:
+                missing_failed_closed = True
+            record("fetch_latest_github_release_apk fails closed when SHA256SUMS.txt lacks asset entry",
+                   missing_failed_closed)
+    finally:
+        mod.urllib.request.urlopen = orig_urlopen
+        if orig_gh_token is None:
+            os.environ.pop("GITHUB_TOKEN", None)
+        else:
+            os.environ["GITHUB_TOKEN"] = orig_gh_token
+        if orig_gh_tok2 is None:
+            os.environ.pop("GH_TOKEN", None)
+        else:
+            os.environ["GH_TOKEN"] = orig_gh_tok2
 
 
 def test_r1_installer_packaging():
@@ -898,6 +1074,7 @@ def main():
     test_cleanup_keep_semantics(mod)
     test_lan_ip_picker(mod)
     test_cold_arp_discovery(mod)
+    test_github_release_fetch_security(mod)
     test_r1_installer_packaging()
     test_pm_readability(mod)
     test_core_process_gate(mod)

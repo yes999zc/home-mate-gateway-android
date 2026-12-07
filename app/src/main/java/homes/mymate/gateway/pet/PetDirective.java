@@ -131,4 +131,34 @@ public final class PetDirective {
         }
         return new PetDirective(mood, action, bubble, ttl, priority, nowMs, source);
     }
+
+    /**
+     * Re-anchors a directive stamped with wall-clock {@code createdAtMs} onto a monotonic
+     * millisecond clock ({@code System.nanoTime() / 1_000_000L}) while preserving its remaining
+     * TTL. Returns {@code null} if {@code directive} is null or already expired.
+     */
+    public static PetDirective reanchorToMonotonic(
+            PetDirective directive, long wallNowMs, long monoNowMs) {
+        if (directive == null) {
+            return null;
+        }
+        long monoDelta = monoNowMs - directive.createdAtMs;
+        long wallDelta = wallNowMs - directive.createdAtMs;
+        if (Math.abs(monoDelta) <= MAX_TTL_MS && Math.abs(wallDelta) > MAX_TTL_MS) {
+            return directive.isExpired(monoNowMs) ? null : directive;
+        }
+        if (directive.isExpired(wallNowMs)) {
+            return null;
+        }
+        long elapsedMs = Math.max(0L, wallDelta);
+        long monoCreatedAtMs = monoNowMs - elapsedMs;
+        return new PetDirective(
+                directive.mood,
+                directive.action,
+                directive.bubbleText,
+                directive.ttlMs,
+                directive.priority,
+                monoCreatedAtMs,
+                directive.source);
+    }
 }

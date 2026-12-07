@@ -1243,6 +1243,9 @@ public final class OtaSelfInstallTest {
         Thread.sleep(250);
         assertEquals(frozen, countPolls(shell), "polls stop after cancel-on-destroy");
         assertEquals(0, sink.countStage("failed"), "cancel emits NO events (quiet stop)");
+        // Calling onCommand after cancel() (worker.shutdownNow()) must be a quiet no-op, not throw RejectedExecutionException
+        mgr.onCommand(server.url("/hm.apk"), sha, 463L);
+        assertEquals(0, sink.countStage("failed"), "post-cancel onCommand does not emit failed or throw");
         server.close();
         deleteRecursively(root);
         deleteRecursively(fallback);

@@ -2251,13 +2251,21 @@ def fetch_latest_github_release_apk(repo, asset_regex, cache_dir=DEFAULT_CACHE_D
 
     expected_sha = ""
     if sums_url:
+        sums_url_effective = apply_mirror_prefix(sums_url, mirror_prefix)
+        sums_headers = {"User-Agent": "HomeMate-R1-Installer"}
         try:
-            sreq = urllib.request.Request(apply_mirror_prefix(sums_url, mirror_prefix), headers=headers)
+            sreq = urllib.request.Request(sums_url_effective, headers=sums_headers)
             with urllib.request.urlopen(sreq, timeout=timeout_s) as sresp:
                 sums_map = parse_sha256sums_text(sresp.read().decode("utf-8", errors="replace"))
-            expected_sha = sums_map.get(name, "")
-        except Exception:
-            expected_sha = ""
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to fetch SHA256SUMS.txt for {repo} release {tag}: {e}"
+            ) from e
+        expected_sha = sums_map.get(name, "")
+        if not expected_sha:
+            raise RuntimeError(
+                f"SHA256SUMS.txt for {repo} release {tag} does not contain an entry for {name}."
+            )
 
     target_dir = os.path.join(cache_dir, re.sub(r"[^A-Za-z0-9._-]", "_", repo), tag)
     os.makedirs(target_dir, exist_ok=True)
@@ -2767,6 +2775,41 @@ def main(argv=None):
         return 2
     set_adb_bin(adb_path)
 
+    has_action_or_install_flag = any([
+        bool(args.ip),
+        bool(args.restore_stock),
+        bool(args.r1_control),
+        bool(args.core_host),
+        bool(args.core_apk),
+        bool(args.gateway_apk),
+        bool(args.apk),
+        bool(args.auto_download),
+        bool(args.mirror_prefix),
+        bool(args.skip_install),
+        bool(args.skip_prep),
+        bool(args.legacy_adb_install),
+        bool(args.force_install),
+        bool(args.uninstall_on_sig_mismatch),
+        bool(args.keep_adb_connected),
+        bool(args.keep_on_failure),
+        args.http_port is not None,
+        args.expect_core_version != "any",
+        args.expect_gateway_version != "any",
+        bool(args.token),
+        bool(args.token_file),
+        bool(args.device_id),
+        args.gateway_vad is not None,
+        bool(args.gateway_vad_mode),
+        args.ambient_light is not None,
+        args.audio_reactive is not None,
+        args.sound_effect is not None,
+        bool(args.eq_preset),
+        args.external_media is not None,
+        args.aec_probe is not None,
+        bool(args.no_verify),
+    ])
+    standalone_discover = bool(args.discover) and not has_action_or_install_flag
+
     target_ip = args.ip
     arp_mac_text = ""
     if not target_ip:
@@ -2779,6 +2822,10 @@ def main(argv=None):
             hint = " (remove --no-scan or pass --subnet <CIDR> / --ip <R1_LAN_IP>)" if args.no_scan else " Pass --ip <R1_LAN_IP> (or --subnet <CIDR>)."
             print(f"ERROR: No Phicomm R1 found on LAN.{hint}", file=sys.stderr)
             return 2
+        if standalone_discover:
+            for cand_ip, cand_mac in found:
+                print(f"[DISCOVER] Found Phicomm R1 at {cand_ip} (MAC {cand_mac})")
+            return 0
         if len(found) > 1:
             print("ERROR: Multiple Phicomm R1 speakers found on LAN; pass --ip <R1_LAN_IP> to pick one:", file=sys.stderr)
             for cand_ip, cand_mac in found:
