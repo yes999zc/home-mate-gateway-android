@@ -38,7 +38,7 @@ This repository is the **Universal Adaptive Android Client & Voice Gateway** in 
 
 | Repository | Latest | Role | Relationship |
 | :--- | :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.7.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.0) | Sovereign Core Brain (`hm-core` + Vue 3 Console + Master Brain + prebuilt standalone Android Core APKs) | **Required prerequisite**: run Docker Core on NAS/PC, or install the prebuilt companion Core APK on-device for zero-NAS standalone |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.7.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.1) | Sovereign Core Brain (`hm-core` + Vue 3 Console + Master Brain + prebuilt standalone Android Core APKs) | **Required prerequisite**: run Docker Core on NAS/PC, or install the prebuilt companion Core APK on-device for zero-NAS standalone |
 | **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.3.2`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.2) | Unified Linux hardware gateway (Echo Dot 2 + Xiaomi LX06 256 MB / 128 MB) | Peer hardware speakers managed together in the Android Whole-House tab |
 | **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.2.0`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.2.0) | Clean ESP-IDF 6.1 multi-board ESP32-S3 gateway (CHD 3.5" / CubeBox 1.54" / Headless) | Peer ESP32-S3 desktop terminals with WakeNet9, Full-Duplex S2S & `DisplayImage` |
 | **`yes999zc/home-mate-gateway-android`** *(this repo)* | [`v2.6.3`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.3) | Universal adaptive zero-dependency Android APK with **Xiao Rui Pixel Pet**, **zero-compile Phicomm R1 Installer** & **Gateway Silero VAD** | Connects over private LAN or Tailscale as both a far-field voice endpoint and a multi-room controller |
@@ -116,7 +116,7 @@ Checksums: [`SHA256SUMS.txt` (`v2.6.3`)](https://github.com/yes999zc/home-mate-g
 2. **Grant Key Permissions**: Grant **Microphone** on launch; for Xiao Rui floating pet & screen-off wake, also allow **Display over other apps** and disable **Battery Optimization** in App Settings.
 3. **Connect to Your Core Brain**:
    - **With NAS Docker Core**: Tap **Scan LAN Core** (UDP `:8933`) and paste your Bearer token from `http://<NAS_IP>:8930` (or enable `lan_gateway_exempt` in Security Settings).
-   - **No NAS (Spare Android All-in-One)**: Also install `HomeMate-Core-v0.7.0-android-universal.apk` from [Core Release `v0.7.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.0), open Core once, and point the Gateway App to `127.0.0.1:8932`.
+   - **No NAS (Spare Android All-in-One)**: Also install `HomeMate-Core-v0.7.1-android-universal.apk` from [Core Release `v0.7.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.1), open Core once, and point the Gateway App to `127.0.0.1:8932`.
 4. **Configure Voice Keys**: Open `http://<CORE_IP>:8930` and fill in LLM / ASR / TTS following [Core README Section 3.9](https://github.com/yes999zc/home-mate/blob/main/README.md#39-first-time-console-setup-llm-asr-tts-s2s-full-duplex--wake-word) until all tests turn green.
 5. **Test Live**: Once the status badge turns green, speak the default wake word (`你好小瑞`)!
 

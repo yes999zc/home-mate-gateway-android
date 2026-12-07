@@ -38,7 +38,7 @@
 
 | 仓库 | 最新版本 | 定位 | 关系 |
 | :--- | :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.7.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.0) | 核心边缘大脑（`hm-core` + Vue 3 控制台 + 家庭主脑编排 + 预编译 Android 独立 Core APK） | **必需前置条件**：NAS / 电脑运行 Docker Core，或直接安装预编译伴侣 Core APK 实现零 NAS 单机运行 |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.7.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.1) | 核心边缘大脑（`hm-core` + Vue 3 控制台 + 家庭主脑编排 + 预编译 Android 独立 Core APK） | **必需前置条件**：NAS / 电脑运行 Docker Core，或直接安装预编译伴侣 Core APK 实现零 NAS 单机运行 |
 | **[`yes999zc/home-mate-gateway-linux`](https://github.com/yes999zc/home-mate-gateway-linux)** | [`v0.3.2`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.2) | Linux 统一硬件语音网关（Echo Dot 2 + 小米 LX06 256MB / 128MB） | 家庭硬件音箱节点，可在 Android「全屋」页统一发现与控播 |
 | **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.2.0`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.2.0) | ESP-IDF 6.1 一仓三板 ESP32-S3 网关（CHD 3.5 寸 / CubeBox 1.54 寸 / 无屏） | 同屋 ESP32-S3 桌面屏与语音终端（WakeNet9、全双工 S2S、`DisplayImage`） |
 | **`yes999zc/home-mate-gateway-android`** *（本仓）* | [`v2.6.3`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.3) | Android 通用自适应零依赖 APK（内置**小瑞像素桌宠**、**斐讯 R1 零编译一键安装包**与**网关侧 Silero VAD**） | 通过局域网或 Tailscale 接入 `hm-core`，兼具远场语音终端 + 全屋中控 |
@@ -116,7 +116,7 @@
 2. **授予关键权限**：打开 App 授予 **麦克风** 权限；如需开启小瑞悬浮桌宠和息屏随时唤醒，建议顺手允许 **悬浮窗** 并在 App「设置」里关闭 **电池优化**。
 3. **连接家庭大脑**：
    - **有 NAS Docker Core**：点「扫描局域网 Core」（UDP `:8933` 自动发现），或在 `http://<NAS_IP>:8930` 控制台复制配对令牌粘贴（也可在控制台「安全」里开启局域网网关免密）。
-   - **无 NAS（闲置手机免 NAS 全合一）**：顺手到 [Core 主仓 `v0.7.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.0) 下载安装 `HomeMate-Core-v0.7.0-android-universal.apk`，打开 Core 后在网关 App 里填 `127.0.0.1:8932` 即可！
+   - **无 NAS（闲置手机免 NAS 全合一）**：顺手到 [Core 主仓 `v0.7.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.1) 下载安装 `HomeMate-Core-v0.7.1-android-universal.apk`，打开 Core 后在网关 App 里填 `127.0.0.1:8932` 即可！
 4. **配置语音密钥**：浏览器打开 `http://<Core_IP>:8930` 按 [主仓 3.9 节控制台配置速查](https://github.com/yes999zc/home-mate/blob/main/README.zh-CN.md#39-首次控制台配置llm--asr--tts--s2s-全双工与唤醒词速查) 填好 LLM / ASR / TTS 并测通全绿。
 5. **喊一声验收**：看到状态栏变绿后，直接喊默认唤醒词 **`你好小瑞，今天几号？`**！
 
